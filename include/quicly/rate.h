@@ -98,6 +98,8 @@ void quicly_ratemeter_init(quicly_ratemeter_t *meter);
 static void quicly_ratemeter_on_app_limited(quicly_ratemeter_t *meter);
 /**
  * Updates the estimation upon receiving an ACK.
+ * @param bytes_acked  cumulative ACKed congestion-controlled bytes for the packet number space being measured.
+ *                     The counter must remain monotonic across address replacement and exclude other paths' ACKs.
  */
 void quicly_ratemeter_on_ack(quicly_ratemeter_t *meter, double now, uint64_t bytes_acked, uint64_t largest_pn_acked,
                              uint64_t next_pn);
