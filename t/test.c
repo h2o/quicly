@@ -1361,7 +1361,7 @@ static void stub_on_lost(quicly_cc_t *cc, const quicly_loss_t *loss, uint32_t by
 {
 }
 
-static void stub_on_sent(quicly_cc_t *cc, const quicly_loss_t *loss, uint32_t bytes, double now)
+static void stub_on_sent(quicly_cc_t *cc, const quicly_loss_t *loss, uint32_t bytes, uint64_t next_pn, double now, int app_limited)
 {
 }
 
