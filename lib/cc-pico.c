@@ -634,7 +634,7 @@ static uint32_t calc_bytes_per_mtu_increase(quicly_cc_t *cc, const quicly_loss_t
 
 static void pico_on_acked(quicly_cc_t *cc, const quicly_loss_t *loss, uint32_t bytes, uint64_t largest_acked, uint32_t inflight,
                           int cc_limited, uint64_t next_pn, double now, uint32_t max_udp_payload_size,
-                          const quicly_cc_ecn_counts_t *l4s)
+                          const quicly_cc_ecn_counts_t *l4s, const quicly_cc_bbr_ack_params_t *bbr_params)
 {
     assert(inflight >= bytes);
 
@@ -811,7 +811,8 @@ static void pico_on_lost(quicly_cc_t *cc, const quicly_loss_t *loss, uint32_t by
      * exit to Rapid Start and related states, before entering the next recovery period in the following blocks. */
     if (quicly_cc_rapid_start_is_in_first_recovery(&cc->rapid_start))
         pico_on_acked(cc, loss, 0, cc->recovery_end, (uint32_t)loss->sentmap.bytes_in_flight, 0, next_pn, now, max_udp_payload_size,
-                      prague_is_running(&cc->state.pico.prague) ? &(quicly_cc_ecn_counts_t){0} : NULL /* keep Prague as is */);
+                      prague_is_running(&cc->state.pico.prague) ? &(quicly_cc_ecn_counts_t){0} : NULL /* keep Prague as is */,
+                      NULL);
 
     /* Prague: past startup, reduce CWND without starting a loss episode or a recovery period. Additive increase does not stop
      * (draft-briscoe-iccrg-prague-congestion-control-04, Section 2.4.3), and a loss that follows is acted on as a new episode,

@@ -1352,7 +1352,7 @@ static int stub_disposed_live_cc;
 
 static void stub_on_acked(quicly_cc_t *cc, const quicly_loss_t *loss, uint32_t bytes, uint64_t largest_acked, uint32_t inflight,
                           int cc_limited, uint64_t next_pn, double now, uint32_t max_udp_payload_size,
-                          const quicly_cc_ecn_counts_t *l4s)
+                          const quicly_cc_ecn_counts_t *l4s, const quicly_cc_bbr_ack_params_t *bbr_params)
 {
 }
 

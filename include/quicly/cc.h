@@ -36,6 +36,7 @@ extern "C" {
 #include "quicly/constants.h"
 #include "quicly/pacer.h"
 #include "quicly/loss.h"
+#include "quicly/cc-bbr.h"
 
 #define QUICLY_MIN_CWND 2
 /**
@@ -473,10 +474,11 @@ struct st_quicly_cc_type_t {
      * @param bytes  bytes newly acknowledged; can be zero
      * @param l4s    increase of the ECN counters (can be zero) if L4S is used, otherwise NULL. A CC that supports L4S adopts the
      *               scalable response once CE is reported, and abandons it once NULL is passed (i.e., ECN has been disabled).
+     * @param bbr_params  send-time state of the newest acked packet, NULL when no packet was newly acked
      */
     void (*cc_on_acked)(quicly_cc_t *cc, const quicly_loss_t *loss, uint32_t bytes, uint64_t largest_acked, uint32_t inflight,
                         int cc_limited, uint64_t next_pn, double now, uint32_t max_udp_payload_size,
-                        const quicly_cc_ecn_counts_t *l4s);
+                        const quicly_cc_ecn_counts_t *l4s, const quicly_cc_bbr_ack_params_t *bbr_params);
     /**
      * Called when a packet is detected as lost.
      * @param bytes    bytes declared lost, or zero iff ECN_CE is observed
