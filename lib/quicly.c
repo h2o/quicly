@@ -461,9 +461,13 @@ struct st_quicly_conn_t {
          */
         quicly_ratemeter_t ratemeter;
         /**
-         * total bytes acked and lost on this path, for rate-based CCs; reset by promote_path
+         * delivery state for rate-based CCs: low 32 bits of the microsecond times of the latest
+         * ack and of the send time of the packet it acked, and the total bytes acked and lost on
+         * this path; reset by promote_path
          */
         struct {
+            uint32_t delivered_time_us;
+            uint32_t delivered_sent_time_us;
             uint64_t delivered;
             uint64_t lost;
         } delivery;
@@ -2218,6 +2222,12 @@ static int delete_path(quicly_conn_t *conn, size_t path_index)
     return do_delete_path(conn, path);
 }
 
+/* low 32 bits of a millisecond time in microseconds */
+static uint32_t delivery_time_us(double at)
+{
+    return (uint32_t)(uint64_t)(at * 1000);
+}
+
 /**
  * paths[0] (the default path) is freed and the path specified by `path_index` is promoted
  */
@@ -2260,6 +2270,8 @@ static quicly_error_t promote_path(quicly_conn_t *conn, size_t path_index)
     quicly_ratemeter_init(&conn->egress.ratemeter);
 
     /* reset delivery state */
+    conn->egress.delivery.delivered_time_us = delivery_time_us(conn->stash.now_double);
+    conn->egress.delivery.delivered_sent_time_us = conn->egress.delivery.delivered_time_us;
     conn->egress.delivery.delivered = 0;
     conn->egress.delivery.lost = 0;
 
@@ -4102,10 +4114,18 @@ static quicly_error_t commit_send_packet(quicly_conn_t *conn, quicly_send_contex
     }
     int app_limited = !conn->egress.is_cc_limited;
     if (quicly_sentmap_is_open(&conn->egress.loss.sentmap)) {
+        /* with nothing in flight, start the delivery-rate reference here so idle time is not measured */
+        if (conn->egress.loss.sentmap.bytes_in_flight == 0) {
+            uint32_t now_us = delivery_time_us(conn->stash.now_double);
+            conn->egress.delivery.delivered_time_us = now_us;
+            conn->egress.delivery.delivered_sent_time_us = now_us;
+        }
         quicly_sent_packet_snapshot_t snapshot = {
             .app_limited = app_limited,
             .delivered_prior = conn->egress.delivery.delivered,
             .lost_prior = conn->egress.delivery.lost,
+            .delivered_time_prior_us = conn->egress.delivery.delivered_time_us,
+            .delivered_sent_time_prior_us = conn->egress.delivery.delivered_sent_time_us,
         };
         quicly_sentmap_set_snapshot(&conn->egress.loss.sentmap, &snapshot);
         quicly_sentmap_commit(&conn->egress.loss.sentmap, (uint16_t)packet_bytes_in_flight, on_promoted_path);
@@ -6626,6 +6646,27 @@ static quicly_error_t handle_reset_stream_frame(quicly_conn_t *conn, struct st_q
     return 0;
 }
 
+/* delivery rate over the interval an ack covers: bytes delivered divided by the longer of
+ * the receive and send intervals (BBR draft 4.1.2); 0 if the packet is older than the last
+ * sample or the interval is shorter than the minimum RTT */
+static uint64_t sample_delivery_rate(quicly_conn_t *conn, const quicly_sent_packet_t *acked)
+{
+    uint32_t now_us = delivery_time_us(conn->stash.now_double);
+    uint32_t sent_us = delivery_time_us(acked->sent_at);
+    uint64_t bandwidth_estimate = 0;
+
+    if ((int32_t)(sent_us - conn->egress.delivery.delivered_sent_time_us) >= 0) {
+        uint32_t received_over = now_us - acked->delivered_time_prior_us;
+        uint32_t sent_over = sent_us - acked->delivered_sent_time_prior_us;
+        uint32_t interval = sent_over > received_over ? sent_over : received_over;
+        if (interval >= conn->egress.loss.rtt.minimum * 1000)
+            bandwidth_estimate = (uint64_t)delivered_since_sent(conn, acked) * 1000000 / interval;
+        conn->egress.delivery.delivered_sent_time_us = sent_us;
+    }
+    conn->egress.delivery.delivered_time_us = now_us;
+    return bandwidth_estimate;
+}
+
 static quicly_error_t handle_reset_stream_at_frame(quicly_conn_t *conn, struct st_quicly_handle_payload_state_t *state)
 {
     /* recognize the frame only when we have declared our willingness to receive it */
@@ -6832,10 +6873,12 @@ static quicly_error_t handle_ack_frame(quicly_conn_t *conn, struct st_quicly_han
                                                        : QUICLY_LOSS_ACK_RECEIVED_KIND_NON_ACK_ELICITING);
 
     /* OnPacketAcked and OnPacketAckedCC */
+    uint64_t bandwidth_estimate = largest_cc_acked.packet_number != UINT64_MAX ? sample_delivery_rate(conn, &largest_cc_acked) : 0;
     quicly_cc_bbr_ack_params_t bbr_params = {
         .delivered_since_sent = delivered_since_sent(conn, &largest_cc_acked),
         .inflight_prior = largest_cc_acked.inflight_prior,
         .lost_since_sent = lost_since_sent(conn, &largest_cc_acked),
+        .bandwidth_estimate = bandwidth_estimate,
         .app_limited = largest_cc_acked.app_limited,
     };
     conn->egress.cc.type->cc_on_acked(&conn->egress.cc, &conn->egress.loss, (uint32_t)bytes_acked, frame.largest_acknowledged,
