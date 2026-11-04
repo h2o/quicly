@@ -7787,8 +7787,8 @@ static quicly_error_t do_receive(quicly_conn_t *conn, struct sockaddr *dest_addr
                 ret = QUICLY_ERROR_PACKET_IGNORED;
                 goto Exit;
             }
-            /* do not accept a second Retry */
-            if (is_retry(conn)) {
+            /* do not accept a second Retry, or a Retry after having received a packet from the server */
+            if (is_retry(conn) || conn->super.state != QUICLY_STATE_FIRSTFLIGHT) {
                 ret = QUICLY_ERROR_PACKET_IGNORED;
                 goto Exit;
             }
