@@ -3381,6 +3381,82 @@ static void test_migration_during_handshake(void)
     subtest("migrate-before-3nd", do_test_migration_during_handshake, 1);
 }
 
+/**
+ * Calls `quicly_send` once, and delivers the datagrams being built to `dst` as being sent from `from`, unless `dst` is NULL. Returns
+ * the number of datagrams, along with the destination address and the size of each datagram.
+ */
+static size_t transmit_from(quicly_conn_t *src, quicly_conn_t *dst, struct sockaddr *from, quicly_address_t *destaddr,
+                            size_t *sizes)
+{
+    quicly_address_t srcaddr;
+    struct iovec datagrams[8];
+    uint8_t buf[PTLS_ELEMENTSOF(datagrams) * quic_ctx.transport_params.max_udp_payload_size];
+    quicly_decoded_packet_t decoded[PTLS_ELEMENTSOF(datagrams) * 4];
+    size_t num_datagrams = PTLS_ELEMENTSOF(datagrams);
+
+    ok(quicly_send(src, destaddr, &srcaddr, datagrams, &num_datagrams, buf, sizeof(buf)) == 0);
+    for (size_t i = 0; i != num_datagrams; ++i)
+        sizes[i] = datagrams[i].iov_len;
+    if (dst != NULL && num_datagrams != 0) {
+        size_t num_decoded = decode_packets(decoded, datagrams, num_datagrams);
+        for (size_t i = 0; i != num_decoded; ++i) {
+            quicly_error_t ret = quicly_receive(dst, NULL, from, decoded + i);
+            ok(ret == 0 || ret == QUICLY_ERROR_PACKET_IGNORED);
+        }
+    }
+
+    return num_datagrams;
+}
+
+static void client_send_one_byte(quicly_conn_t *client)
+{
+    quicly_stream_t *stream;
+    ok(quicly_open_stream(client, &stream, 0) == 0);
+    ok(quicly_streambuf_egress_write(stream, "a", 1) == 0);
+}
+
+/**
+ * A peer that sends a small datagram from a spoofed address cannot make the server send more than `pre_validation_amplification_limit`
+ * times the amount to that address, throughout all the attempts of path validation.
+ */
+static void test_path_validation_spoofed(void)
+{
+    quicly_conn_t *client, *server;
+    struct sockaddr_in newaddr = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(0x7f000002), .sin_port = htons(12345)};
+    quicly_address_t destaddr;
+    size_t sizes[8], num_datagrams;
+
+    test_setup_connected_peers(&client, &server);
+
+    /* client sends a small datagram, which reaches the server with the source address being spoofed */
+    client_send_one_byte(client);
+    num_datagrams = transmit_from(client, server, (void *)&newaddr, &destaddr, sizes);
+    ok(num_datagrams == 1);
+    ok(server->paths[1] != NULL);
+    ok(server->paths[1]->num_bytes.received == sizes[0]);
+    uint64_t budget = sizes[0] * quic_ctx.pre_validation_amplification_limit;
+    ok(budget < server->egress.max_udp_payload_size);
+
+    /* run the server until it gives up path validation, discarding everything it sends */
+    uint64_t bytes_sent_to_newaddr = 0;
+    for (size_t i = 0; server->paths[1] != NULL && i < 1000; ++i) {
+        int64_t timeout = quicly_get_first_timeout(server);
+        if (quic_now < timeout)
+            quic_now = timeout;
+        num_datagrams = transmit_from(server, NULL, NULL, &destaddr, sizes);
+        if (num_datagrams != 0 && compare_socket_address(&destaddr.sa, (void *)&newaddr) == 0) {
+            for (size_t j = 0; j != num_datagrams; ++j)
+                bytes_sent_to_newaddr += sizes[j];
+        }
+    }
+    ok(server->paths[1] == NULL);
+    ok(server->super.stats.num_paths.validation_failed == 1);
+    ok(0 < bytes_sent_to_newaddr && bytes_sent_to_newaddr <= budget);
+
+    quicly_free(client);
+    quicly_free(server);
+}
+
 static size_t test_stats_foreach_next_off;
 
 static void test_stats_foreach_field(size_t off, size_t size)
@@ -3562,6 +3638,7 @@ int main(int argc, char **argv)
     subtest("lower-receive-window", test_lower_receive_window);
     subtest("state-exhaustion", test_state_exhaustion);
     subtest("migration-during-handshake", test_migration_during_handshake);
+    subtest("path-validation-spoofed", test_path_validation_spoofed);
 
     subtest("stats-foreach", test_stats_foreach);
 
