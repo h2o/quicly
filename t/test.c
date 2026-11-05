@@ -1345,6 +1345,93 @@ static void test_set_cc(void)
     ok(strcmp(stats.cc.type->name, "reno") == 0);
 }
 
+/* stub controllers with a fixed cwnd, recording what quicly calls */
+static size_t stub_num_disposed;
+static quicly_cc_t *stub_last_disposed;
+
+static void stub_on_acked(quicly_cc_t *cc, const quicly_loss_t *loss, uint32_t bytes, uint64_t largest_acked, uint32_t inflight,
+                          int cc_limited, uint64_t next_pn, double now, uint32_t max_udp_payload_size,
+                          const quicly_cc_ecn_counts_t *l4s)
+{
+}
+
+static void stub_on_lost(quicly_cc_t *cc, const quicly_loss_t *loss, uint32_t bytes, uint64_t lost_pn, uint64_t next_pn, double now,
+                         uint32_t max_udp_payload_size)
+{
+}
+
+static void stub_on_sent(quicly_cc_t *cc, const quicly_loss_t *loss, uint32_t bytes, double now)
+{
+}
+
+static void stub_dispose(quicly_cc_t *cc)
+{
+    ++stub_num_disposed;
+    stub_last_disposed = cc;
+}
+
+static int stub_switch_a(quicly_cc_t *cc);
+static int stub_switch_b(quicly_cc_t *cc);
+
+static int stub_refuse_switch(quicly_cc_t *cc)
+{
+    return 0;
+}
+
+#define STUB_CC_TYPE(name_, switch_, ...)                                                                                          \
+    {.name = name_,                                                                                                                \
+     .cc_init = &quicly_cc_reno_init,                                                                                              \
+     .cc_on_acked = stub_on_acked,                                                                                                 \
+     .cc_on_lost = stub_on_lost,                                                                                                   \
+     .cc_on_sent = stub_on_sent,                                                                                                   \
+     .cc_switch = switch_,                                                                                                         \
+     __VA_ARGS__}
+static quicly_cc_type_t stub_type_a = STUB_CC_TYPE("stub-a", stub_switch_a, .cc_dispose = stub_dispose);
+static quicly_cc_type_t stub_type_b = STUB_CC_TYPE("stub-b", stub_switch_b, .cc_dispose = stub_dispose);
+static quicly_cc_type_t stub_type_refusing = STUB_CC_TYPE("stub-refusing", stub_refuse_switch);
+#undef STUB_CC_TYPE
+
+static int stub_switch_a(quicly_cc_t *cc)
+{
+    cc->type = &stub_type_a;
+    return 1;
+}
+
+static int stub_switch_b(quicly_cc_t *cc)
+{
+    cc->type = &stub_type_b;
+    return 1;
+}
+
+static void test_set_cc_dispose(void)
+{
+    quicly_conn_t *conn;
+    ok(quicly_connect(&conn, &quic_ctx, "example.com", &fake_address.sa, NULL, new_master_id(), ptls_iovec_init(NULL, 0), NULL,
+                      NULL, NULL) == 0);
+    stub_num_disposed = 0;
+
+    ok(quicly_set_cc(conn, &stub_type_a));
+    ok(stub_num_disposed == 0);
+
+    /* the old state is the live state, so it must not be freed */
+    ok(quicly_set_cc(conn, &stub_type_a));
+    ok(stub_num_disposed == 0);
+    ok(conn->egress.cc.type == &stub_type_a);
+
+    ok(!quicly_set_cc(conn, &stub_type_refusing));
+    ok(stub_num_disposed == 0);
+    ok(conn->egress.cc.type == &stub_type_a);
+
+    /* the copy of the old state is disposed of, not the live one */
+    ok(quicly_set_cc(conn, &stub_type_b));
+    ok(stub_num_disposed == 1);
+    ok(stub_last_disposed != &conn->egress.cc);
+    ok(conn->egress.cc.type == &stub_type_b);
+
+    quicly_free(conn);
+    ok(stub_num_disposed == 2);
+}
+
 static void test_cc_accel_context(void)
 {
     quicly_init_cc_t *const policies[] = {&quicly_cc_cubic_init, &quicly_cc_cuback_init};
@@ -3745,6 +3832,7 @@ int main(int argc, char **argv)
     subtest("test-nondecryptable-initial", test_nondecryptable_initial);
     subtest("set_cc", test_set_cc);
     subtest("egress-selection", test_egress_selection);
+    subtest("set_cc_dispose", test_set_cc_dispose);
     subtest("cc-accel-context", test_cc_accel_context);
     subtest("ecn-index-from-bits", test_ecn_index_from_bits);
     subtest("l4s-context", test_l4s_context);
