@@ -2263,6 +2263,8 @@ static quicly_error_t promote_path(quicly_conn_t *conn, size_t path_index)
     conn->paths[0] = conn->paths[path_index];
     conn->paths[path_index] = NULL;
     conn->super.stats.num_paths.promoted += 1;
+    if (conn->paths[0]->path_response.send_)
+        conn->egress.pending_flows |= QUICLY_PENDING_FLOW_OTHERS_BIT;
 
     ret = do_delete_path(conn, path);
 
@@ -2310,7 +2312,9 @@ static void recalc_send_probe_at(quicly_conn_t *conn)
 {
     conn->egress.send_probe_at = INT64_MAX;
 
-    for (size_t i = 0; i < PTLS_ELEMENTSOF(conn->paths); ++i) {
+    /* path 0 is skipped; it never sends PATH_CHALLENGE, and PATH_RESPONSE on that path is sent along with other control frames */
+    assert(conn->paths[0]->path_challenge.send_at == INT64_MAX);
+    for (size_t i = 1; i < PTLS_ELEMENTSOF(conn->paths); ++i) {
         if (conn->paths[i] == NULL)
             continue;
         if (conn->egress.send_probe_at > conn->paths[i]->path_challenge.send_at)
@@ -5508,7 +5512,10 @@ static quicly_error_t send_path_challenge(quicly_conn_t *conn, quicly_send_conte
 {
     quicly_error_t ret;
 
-    if ((ret = do_allocate_frame(conn, s, QUICLY_PATH_CHALLENGE_FRAME_CAPACITY, ALLOCATE_FRAME_TYPE_NON_ACK_ELICITING)) != 0)
+    /* on path 0, the frame is sent as an ordinary control frame that is subject to CC and the anti-amplification limit */
+    enum allocate_frame_type frame_type =
+        s->path_index == 0 ? ALLOCATE_FRAME_TYPE_ACK_ELICITING : ALLOCATE_FRAME_TYPE_NON_ACK_ELICITING;
+    if ((ret = do_allocate_frame(conn, s, QUICLY_PATH_CHALLENGE_FRAME_CAPACITY, frame_type)) != 0)
         return ret;
 
     s->dst = quicly_encode_path_challenge_frame(s->dst, is_response, data);
@@ -5640,6 +5647,14 @@ static int update_traffic_key_cb(ptls_update_traffic_key_t *self, ptls_t *tls, i
 static quicly_error_t send_other_control_frames(quicly_conn_t *conn, quicly_send_context_t *s)
 {
     quicly_error_t ret;
+
+    /* PATH_RESPONSE */
+    if (conn->paths[0]->path_response.send_) {
+        if ((ret = send_path_challenge(conn, s, 1, conn->paths[0]->path_response.data,
+                                       1 /* under CC, frames can always be packed to full size */)) != 0)
+            return ret;
+        conn->paths[0]->path_response.send_ = 0;
+    }
 
     /* MAX_STREAMS */
     if ((ret = send_max_streams(conn, 1, s)) != 0)
@@ -5822,7 +5837,8 @@ static quicly_error_t do_send(quicly_conn_t *conn, quicly_send_context_t *s)
     /* setup 0-RTT or 1-RTT send context (as the availability of the two epochs are mutually exclusive, we can try 1-RTT first as an
      * optimization), then send application data if that succeeds */
     if (setup_send_space(conn, QUICLY_EPOCH_1RTT, s) != NULL || setup_send_space(conn, QUICLY_EPOCH_0RTT, s) != NULL) {
-        { /* path_challenge / response */
+        if (s->path_index != 0) {
+            /* path_challenge / response on backup paths */
             struct st_quicly_conn_path_t *path = conn->paths[s->path_index];
             assert(path != NULL);
             int send_challenge = path->path_challenge.send_at <= conn->stash.now, send_response = path->path_response.send_;
@@ -5855,10 +5871,8 @@ static quicly_error_t do_send(quicly_conn_t *conn, quicly_send_context_t *s)
                 path->path_response.send_ = 0;
                 s->recalc_send_probe_at = 1;
             }
-        }
-        /* non probing frames are sent only on path zero */
-        if (s->path_index == 0) {
-            /* acks */
+        } else {
+            /* non probing frames are sent only on path zero, starting with ACKs */
             if (conn->application->one_rtt_writable && conn->egress.send_ack_at <= conn->stash.now &&
                 conn->application->super.unacked_count != 0) {
                 if ((ret = send_ack(conn, &conn->application->super, s)) != 0)
@@ -6934,7 +6948,11 @@ static quicly_error_t handle_path_challenge_frame(quicly_conn_t *conn, struct st
     struct st_quicly_conn_path_t *path = conn->paths[state->path_index];
     memcpy(path->path_response.data, frame.data, QUICLY_PATH_CHALLENGE_DATA_LEN);
     path->path_response.send_ = 1;
-    conn->egress.send_probe_at = 0;
+    if (state->path_index == 0) {
+        conn->egress.pending_flows |= QUICLY_PENDING_FLOW_OTHERS_BIT;
+    } else {
+        conn->egress.send_probe_at = 0;
+    }
 
     return 0;
 }
