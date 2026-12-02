@@ -39,18 +39,21 @@ void quicly_ratemeter_on_ack(quicly_ratemeter_t *meter, double now, uint64_t byt
         if (largest_pn_acked < meter->window.end_pn)
             return;
         /* The window has ended; update the estimate using the window as a sample, unless it is an application-limited one that is
-         * not higher than the latest sample. The estimate is updated in the same way as smoothed_rtt and rttvar of RFC 9002. */
-        double sample = (bytes_acked - meter->window.bytes_acked) * 1000 / (now - meter->window.at);
-        int app_limited = meter->window.app_limited.send_side || meter->window.app_limited.receive_side;
-        if (!app_limited || isnan(meter->estimate.smoothed) || sample > meter->estimate.latest) {
-            if (isnan(meter->estimate.smoothed)) {
-                meter->estimate.smoothed = sample;
-                meter->estimate.variation = sample / 2;
-            } else {
-                meter->estimate.variation = meter->estimate.variation * 3 / 4 + fabs(meter->estimate.smoothed - sample) / 4;
-                meter->estimate.smoothed = meter->estimate.smoothed * 7 / 8 + sample / 8;
+         * not higher than the latest sample, or one that took no time or acknowledged no bytes (e.g., ended by a late ACK). The
+         * estimate is updated in the same way as smoothed_rtt and rttvar of RFC 9002. */
+        if (now > meter->window.at && bytes_acked > meter->window.bytes_acked) {
+            double sample = (bytes_acked - meter->window.bytes_acked) * 1000 / (now - meter->window.at);
+            int app_limited = meter->window.app_limited.send_side || meter->window.app_limited.receive_side;
+            if (!app_limited || isnan(meter->estimate.smoothed) || sample > meter->estimate.latest) {
+                if (isnan(meter->estimate.smoothed)) {
+                    meter->estimate.smoothed = sample;
+                    meter->estimate.variation = sample / 2;
+                } else {
+                    meter->estimate.variation = meter->estimate.variation * 3 / 4 + fabs(meter->estimate.smoothed - sample) / 4;
+                    meter->estimate.smoothed = meter->estimate.smoothed * 7 / 8 + sample / 8;
+                }
+                meter->estimate.latest = sample;
             }
-            meter->estimate.latest = sample;
         }
     }
 
