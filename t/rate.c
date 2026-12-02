@@ -91,6 +91,28 @@ static double ack_after_50ms(double sent_at)
     return sent_at + 50;
 }
 
+static void test_degenerate_windows(void)
+{
+    quicly_ratemeter_t meter;
+    quicly_ratemeter_init(&meter);
+
+    /* the first ACK starts a window, ending at the ACK of pn 1 */
+    quicly_ratemeter_on_ack(&meter, 1000, 0, 0, 1);
+    /* the window ends without time having passed: no sample */
+    quicly_ratemeter_on_ack(&meter, 1000, 1000, 1, 2);
+    CHECK_REPORT(0, 0, 0);
+    /* the window ends without bytes acknowledged: no sample */
+    quicly_ratemeter_on_ack(&meter, 1050, 1000, 2, 3);
+    CHECK_REPORT(0, 0, 0);
+    /* 1000 bytes in 50ms */
+    quicly_ratemeter_on_ack(&meter, 1100, 2000, 3, 4);
+    CHECK_REPORT(20000, 20000, 10000);
+    /* the estimate is retained over windows without time or bytes */
+    quicly_ratemeter_on_ack(&meter, 1100, 3000, 4, 5);
+    quicly_ratemeter_on_ack(&meter, 1150, 3000, 5, 6);
+    CHECK_REPORT(20000, 20000, 10000);
+}
+
 static void test_basic(void)
 {
     static struct sim_t sim;
@@ -162,6 +184,7 @@ static void test_ack_compression(void)
 
 void test_rate(void)
 {
+    subtest("degenerate-windows", test_degenerate_windows);
     subtest("basic", test_basic);
     subtest("short-flights", test_short_flights);
     subtest("ack-compression", test_ack_compression);
