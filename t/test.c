@@ -3670,6 +3670,124 @@ static void test_stats_foreach(void)
 #undef CHECK
 }
 
+static void test_app_limited_growth(void)
+{
+    quicly_init_cc_t *saved_init_cc = quic_ctx.egress[0].cc.init_cc;
+    quic_ctx.egress[0].cc.init_cc = &quicly_cc_reno_init;
+    int saved_respect_app_limited = quic_ctx.egress[0].respect_app_limited;
+    quic_ctx.egress[0].respect_app_limited = 1;
+    quicly_conn_t *client, *server;
+    test_setup_connected_peers(&client, &server);
+    uint32_t mtu = client->egress.max_udp_payload_size, cwnd_initial = client->egress.cc.cwnd;
+
+    /* the target: twice the largest flight */
+    quic_ctx.egress[0].app_limited_growth = QUICLY_APP_LIMITED_GROWTH_LONG_FLIGHT;
+    ok(app_growth_target(client) == 0);
+    client->stash.now = quic_now;
+    client->egress.app_growth.bucket_at = quic_now; /* a bucket starting now */
+    app_growth_on_ack(client, 30000);
+    app_growth_on_ack(client, 20000);
+    ok(app_growth_target(client) == 60000);
+    /* flights are remembered for 5 to 10 minutes */
+    client->stash.now = quic_now + 300000;
+    app_growth_on_ack(client, 10000);
+    ok(app_growth_target(client) == 60000);
+    client->stash.now = quic_now + 600000;
+    app_growth_on_ack(client, 5000);
+    ok(app_growth_target(client) == 20000);
+    /* both buckets are cleared after 10 minutes */
+    client->stash.now = quic_now + 1300000;
+    app_growth_on_ack(client, 1000);
+    ok(app_growth_target(client) == 2000);
+    /* a late ACK does not extend a bucket */
+    memset(&client->egress.app_growth, 0, sizeof(client->egress.app_growth));
+    client->stash.now = quic_now;
+    client->egress.app_growth.bucket_at = quic_now;
+    app_growth_on_ack(client, 30000);
+    client->stash.now = quic_now + 590000;
+    app_growth_on_ack(client, 1000);
+    ok(app_growth_target(client) == 60000);
+    client->stash.now = quic_now + 610000;
+    app_growth_on_ack(client, 1000);
+    ok(app_growth_target(client) == 2000);
+
+    /* after a flight of 15 packets, app-limited flights of 2 packets grow CWND to 30 packets */
+    memset(&client->egress.app_growth, 0, sizeof(client->egress.app_growth));
+    client->stash.now = 0;
+    client->egress.app_growth.bucket_at = quic_now;
+    client->egress.app_growth.flight_max[0] = 15 * mtu;
+    uint32_t target = 30 * mtu;
+    ok(target > cwnd_initial);
+    quicly_stream_t *stream;
+    ok(quicly_open_stream(client, &stream, 0) == 0);
+    uint8_t zeros[2 * 1500] = {0};
+    for (int i = 0; i != 100; ++i) {
+        ok(quicly_streambuf_egress_write(stream, zeros, 2 * mtu) == 0);
+        ok(transmit(client, server) > 0);
+        quic_now += QUICLY_DELAYED_ACK_TIMEOUT;
+        ok(transmit(server, client) == 1);
+    }
+    ok(client->egress.cc.cwnd == target);
+
+    /* without it, CWND does not grow */
+    quic_ctx.egress[0].app_limited_growth = 0;
+    client->egress.app_growth.flight_max[0] = 30 * mtu;
+    for (int i = 0; i != 10; ++i) {
+        ok(quicly_streambuf_egress_write(stream, zeros, 2 * mtu) == 0);
+        ok(transmit(client, server) > 0);
+        quic_now += QUICLY_DELAYED_ACK_TIMEOUT;
+        ok(transmit(server, client) == 1);
+    }
+    ok(client->egress.cc.cwnd == target);
+    ok(client->super.stats.num_packets.lost == 0);
+
+    quicly_free(client);
+    quicly_free(server);
+    quic_ctx.egress[0].respect_app_limited = saved_respect_app_limited;
+    quic_ctx.egress[0].cc.init_cc = saved_init_cc;
+}
+
+static void test_app_limited_growth_cubic(void)
+{
+    quicly_init_cc_t *saved_init_cc = quic_ctx.egress[0].cc.init_cc;
+    quic_ctx.egress[0].cc.init_cc = &quicly_cc_cubic_init;
+    int saved_respect_app_limited = quic_ctx.egress[0].respect_app_limited;
+    quic_ctx.egress[0].respect_app_limited = 1;
+    quic_ctx.egress[0].app_limited_growth = QUICLY_APP_LIMITED_GROWTH_LONG_FLIGHT;
+    quicly_conn_t *client, *server;
+    test_setup_connected_peers(&client, &server);
+    uint32_t mtu = client->egress.max_udp_payload_size;
+
+    /* in congestion avoidance, after a flight of 30 packets */
+    struct st_quicly_cc_cubic_t *cubic = &client->egress.cc.state.pico.cubic;
+    uint32_t cwnd = client->egress.cc.cwnd;
+    client->egress.cc.ssthresh = cwnd;
+    cubic->cwnd_prior = cwnd;
+    cubic->w_est = cwnd;
+    client->egress.app_growth.bucket_at = quic_now;
+    client->egress.app_growth.flight_max[0] = 30 * mtu;
+    ok(app_growth_target(client) > cwnd);
+
+    /* app-limited ACKs grow neither CWND nor W_est */
+    quicly_stream_t *stream;
+    ok(quicly_open_stream(client, &stream, 0) == 0);
+    uint8_t zeros[2 * 1500] = {0};
+    for (int i = 0; i != 50; ++i) {
+        ok(quicly_streambuf_egress_write(stream, zeros, 2 * mtu) == 0);
+        ok(transmit(client, server) > 0);
+        quic_now += QUICLY_DELAYED_ACK_TIMEOUT;
+        ok(transmit(server, client) == 1);
+    }
+    ok(client->egress.cc.cwnd == cwnd);
+    ok(cubic->w_est == cwnd);
+
+    quicly_free(client);
+    quicly_free(server);
+    quic_ctx.egress[0].app_limited_growth = 0;
+    quic_ctx.egress[0].respect_app_limited = saved_respect_app_limited;
+    quic_ctx.egress[0].cc.init_cc = saved_init_cc;
+}
+
 int main(int argc, char **argv)
 {
     static ptls_iovec_t cert;
@@ -3753,6 +3871,8 @@ int main(int argc, char **argv)
     subtest("resume-sendrate", test_resume_sendrate);
     subtest("jumpstart-cwnd", test_jumpstart_cwnd);
     subtest("jumpstart", test_jumpstart);
+    subtest("app-limited-growth", test_app_limited_growth);
+    subtest("app-limited-growth-cubic", test_app_limited_growth_cubic);
     subtest("ack-for-unsent-pn", test_ack_for_unsent_pn);
     subtest("datagram-frame-amplification-limit", test_datagram_frame_amplification_limit);
     subtest("datagram-frame-max-size", test_datagram_frame_max_size);

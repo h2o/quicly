@@ -396,6 +396,13 @@ struct st_quicly_conn_t {
          */
         uint64_t cc_limited_end_pn;
         /**
+         * largest bytes in flight of the current and the previous 5-minute bucket, for `app_limited_growth`
+         */
+        struct {
+            uint64_t flight_max[2];
+            int64_t bucket_at;
+        } app_growth;
+        /**
          * pacer
          */
         quicly_pacer_t *pacer;
@@ -813,6 +820,33 @@ static void update_ecn_state(quicly_conn_t *conn, enum en_quicly_ecn_state new_s
 static struct st_quicly_context_egress_t *get_egress_context(quicly_conn_t *conn)
 {
     return &conn->super.ctx->egress[conn->egress.alt_ctx];
+}
+
+#define APP_GROWTH_BUCKET_MSEC 300000
+
+/**
+ * records the bytes in flight upon receiving an ACK
+ */
+static void app_growth_on_ack(quicly_conn_t *conn, uint64_t flight)
+{
+    int64_t elapsed = conn->stash.now - conn->egress.app_growth.bucket_at;
+    if (elapsed >= APP_GROWTH_BUCKET_MSEC) {
+        /* buckets are aligned, so that sparse ACKs do not extend them */
+        conn->egress.app_growth.flight_max[1] = elapsed < 2 * APP_GROWTH_BUCKET_MSEC ? conn->egress.app_growth.flight_max[0] : 0;
+        conn->egress.app_growth.flight_max[0] = 0;
+        conn->egress.app_growth.bucket_at += elapsed - elapsed % APP_GROWTH_BUCKET_MSEC;
+    }
+    if (conn->egress.app_growth.flight_max[0] < flight)
+        conn->egress.app_growth.flight_max[0] = flight;
+}
+
+/**
+ * returns the CWND up to which app-limited ACKs can grow it
+ */
+static uint64_t app_growth_target(quicly_conn_t *conn)
+{
+    uint64_t *max = conn->egress.app_growth.flight_max;
+    return 2 * (max[0] > max[1] ? max[0] : max[1]);
 }
 
 static int is_l4s(quicly_conn_t *conn)
@@ -2237,6 +2271,7 @@ static quicly_error_t promote_path(quicly_conn_t *conn, size_t path_index)
     conn->egress.cc.type->cc_init->cb(conn->egress.cc.type->cc_init, &conn->egress.cc, &get_egress_context(conn)->cc,
                                       conn->egress.max_udp_payload_size, conn->stash.now);
     conn->egress.cc_limited_end_pn = 0;
+    memset(&conn->egress.app_growth, 0, sizeof(conn->egress.app_growth));
 
     /* set jumpstart target */
     calc_resume_sendrate(conn, &conn->super.stats.jumpstart.prev_rate, &conn->super.stats.jumpstart.prev_rtt);
@@ -6756,11 +6791,26 @@ static quicly_error_t handle_ack_frame(quicly_conn_t *conn, struct st_quicly_han
                                                                            : QUICLY_LOSS_ACK_RECEIVED_KIND_ACK_ELICITING
                                                        : QUICLY_LOSS_ACK_RECEIVED_KIND_NON_ACK_ELICITING);
 
+    /* app_limited_growth: let app-limited ACKs grow CWND up to the target; not applied to Cubic in congestion avoidance, which
+     * would grow W_est beyond the target (its clock is stopped while app-limited) */
+    uint32_t app_growth_cap = 0;
+    if (get_egress_context(conn)->app_limited_growth != 0 && bytes_acked != 0) {
+        app_growth_on_ack(conn, conn->egress.loss.sentmap.bytes_in_flight + bytes_acked);
+        uint64_t target = app_growth_target(conn);
+        if (!cc_limited && target > conn->egress.cc.cwnd &&
+            !(conn->egress.cc.type == &quicly_cc_type_cubic && conn->egress.cc.cwnd >= conn->egress.cc.ssthresh)) {
+            cc_limited = 1;
+            app_growth_cap = target < UINT32_MAX ? (uint32_t)target : UINT32_MAX;
+        }
+    }
+
     /* OnPacketAcked and OnPacketAckedCC */
     conn->egress.cc.type->cc_on_acked(&conn->egress.cc, &conn->egress.loss, (uint32_t)bytes_acked, frame.largest_acknowledged,
                                       (uint32_t)(conn->egress.loss.sentmap.bytes_in_flight + bytes_acked), cc_limited,
                                       conn->egress.packet_number, conn->stash.now, conn->egress.max_udp_payload_size,
                                       conn->egress.ecn.state != QUICLY_ECN_OFF && is_l4s(conn) ? &ecn_counts : NULL);
+    if (app_growth_cap != 0 && conn->egress.cc.cwnd > app_growth_cap)
+        conn->egress.cc.cwnd = app_growth_cap;
     QUICLY_PROBE(QUICTRACE_CC_ACK, conn, conn->stash.now, &conn->egress.loss.rtt, conn->egress.cc.cwnd,
                  conn->egress.loss.sentmap.bytes_in_flight);
 
