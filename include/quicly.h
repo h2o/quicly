@@ -295,6 +295,11 @@ typedef struct st_quicly_salt_t {
 #define QUICLY_ECN_MODE_CLASSIC 1
 #define QUICLY_ECN_MODE_L4S 2
 
+/**
+ * target of `app_limited_growth`: twice the largest bytes in flight of the last 5 to 10 minutes (cf. RFC 7661)
+ */
+#define QUICLY_APP_LIMITED_GROWTH_LONG_FLIGHT 0x1
+
 struct st_quicly_context_t {
     /**
      * tls context to use
@@ -454,6 +459,11 @@ struct st_quicly_context_t {
          * if CC should take app-limited into consideration
          */
         uint8_t respect_app_limited : 1;
+        /**
+         * with `respect_app_limited`, lets app-limited ACKs grow CWND up to the targets selected by the QUICLY_APP_LIMITED_GROWTH_*
+         * bits
+         */
+        uint8_t app_limited_growth : 1;
     } egress[1 + QUICLY_NUM_ALT_EGRESS];
 };
 

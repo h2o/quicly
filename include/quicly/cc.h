@@ -287,6 +287,10 @@ typedef struct st_quicly_cc_t {
      */
     uint32_t ssthresh;
     /**
+     * If non-zero, the CWND up to which the ACK being processed by `cc_on_acked` may grow it (see `app_limited_growth`).
+     */
+    uint32_t cwnd_growth_limit;
+    /**
      * Packet number indicating end of recovery period, if in recovery.
      */
     uint64_t recovery_end;
