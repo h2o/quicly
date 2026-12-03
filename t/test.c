@@ -3747,6 +3747,47 @@ static void test_app_limited_growth(void)
     quic_ctx.egress[0].cc.init_cc = saved_init_cc;
 }
 
+static void test_app_limited_growth_migration(void)
+{
+    quicly_init_cc_t *saved_init_cc = quic_ctx.egress[0].cc.init_cc;
+    quic_ctx.egress[0].cc.init_cc = &quicly_cc_reno_init;
+    quic_ctx.egress[0].app_limited_growth = QUICLY_APP_LIMITED_GROWTH_LONG_FLIGHT;
+    quicly_conn_t *client, *server;
+    test_setup_connected_peers(&client, &server);
+    uint32_t mtu = client->egress.max_udp_payload_size;
+    quicly_stream_t *stream;
+    ok(quicly_open_stream(client, &stream, 0) == 0);
+    uint8_t zeros[10 * 1500] = {0};
+
+    /* a flight of 10 packets is lost on the old path */
+    ok(quicly_streambuf_egress_write(stream, zeros, 10 * mtu) == 0);
+    quicly_address_t dest, src;
+    struct iovec datagrams[16];
+    uint8_t buf[16 * 1500];
+    size_t num_datagrams = PTLS_ELEMENTSOF(datagrams);
+    ok(quicly_send(client, &dest, &src, datagrams, &num_datagrams, buf, sizeof(buf)) == 0);
+    ok(num_datagrams >= 10);
+    uint64_t old_in_flight = client->egress.loss.sentmap.bytes_in_flight;
+    ok(old_in_flight >= 10 * mtu);
+
+    /* as when the path is promoted */
+    memset(&client->egress.app_growth, 0, sizeof(client->egress.app_growth));
+    client->egress.pn_path_start = client->egress.packet_number;
+
+    /* the ACK of 2 packets sent on the new path records their flight, not the old one */
+    ok(quicly_streambuf_egress_write(stream, zeros, 2 * mtu) == 0);
+    ok(transmit(client, server) > 0);
+    quic_now += QUICLY_DELAYED_ACK_TIMEOUT;
+    ok(transmit(server, client) > 0);
+    ok(client->egress.app_growth.flight_max[0] != 0);
+    ok(client->egress.app_growth.flight_max[0] < old_in_flight);
+
+    quicly_free(client);
+    quicly_free(server);
+    quic_ctx.egress[0].app_limited_growth = 0;
+    quic_ctx.egress[0].cc.init_cc = saved_init_cc;
+}
+
 static void test_app_limited_growth_cubic(void)
 {
     quicly_init_cc_t *saved_init_cc = quic_ctx.egress[0].cc.init_cc;
@@ -3872,6 +3913,7 @@ int main(int argc, char **argv)
     subtest("jumpstart-cwnd", test_jumpstart_cwnd);
     subtest("jumpstart", test_jumpstart);
     subtest("app-limited-growth", test_app_limited_growth);
+    subtest("app-limited-growth-migration", test_app_limited_growth_migration);
     subtest("app-limited-growth-cubic", test_app_limited_growth_cubic);
     subtest("ack-for-unsent-pn", test_ack_for_unsent_pn);
     subtest("datagram-frame-amplification-limit", test_datagram_frame_amplification_limit);

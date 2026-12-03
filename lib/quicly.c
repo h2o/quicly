@@ -6795,7 +6795,6 @@ static quicly_error_t handle_ack_frame(quicly_conn_t *conn, struct st_quicly_han
      * would grow W_est beyond the target (its clock is stopped while app-limited) */
     uint32_t app_growth_cap = 0;
     if (get_egress_context(conn)->app_limited_growth != 0 && bytes_acked != 0) {
-        app_growth_on_ack(conn, conn->egress.loss.sentmap.bytes_in_flight + bytes_acked);
         uint64_t target = app_growth_target(conn);
         if (!cc_limited && target > conn->egress.cc.cwnd &&
             !(conn->egress.cc.type == &quicly_cc_type_cubic && conn->egress.cc.cwnd >= conn->egress.cc.ssthresh)) {
@@ -6827,6 +6826,10 @@ static quicly_error_t handle_ack_frame(quicly_conn_t *conn, struct st_quicly_han
     if ((ret = quicly_loss_detect_loss(&conn->egress.loss, conn->stash.now, conn->super.remote.transport_params.max_ack_delay,
                                        conn->initial == NULL && conn->handshake == NULL, on_loss_detected)) != 0)
         return ret;
+
+    /* app_limited_growth: record the flight, less the packets this ACK shows lost (e.g., those left on a previous path) */
+    if (get_egress_context(conn)->app_limited_growth != 0 && bytes_acked != 0)
+        app_growth_on_ack(conn, conn->egress.loss.sentmap.bytes_in_flight + bytes_acked);
 
     /* ECN: report CE as congestion; for L4S, the counts have already been fed to the marking estimator through `cc_on_acked` */
     if (ecn_counts.ce != 0)
