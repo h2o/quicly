@@ -738,7 +738,7 @@ static void pico_on_acked(quicly_cc_t *cc, const quicly_loss_t *loss, uint32_t b
     if (in_prague_ca(cc)) {
         prague_grow(&cc->state.pico.prague, &cc->cwnd, cc->conf->normalize_mtu, loss->rtt.smoothed, bytes, max_udp_payload_size,
                     l4s);
-        if (abba_enabled(cc)) {
+        if (abba_enabled(cc) && cc->cwnd_growth_limit == 0) {
             uint32_t accel_cwnd = abba_on_growth(&cc->state.pico.abba, pre_cwnd, cc->cwnd, bytes, &loss->rtt,
                                                  cc->state.pico.cuback.cwnd_prior, NULL);
             if (cc->cwnd < accel_cwnd) {
@@ -754,6 +754,10 @@ static void pico_on_acked(quicly_cc_t *cc, const quicly_loss_t *loss, uint32_t b
     if (cc->state.pico.bytes_to_mtu_increase == 0)
         cc->state.pico.bytes_to_mtu_increase = calc_bytes_per_mtu_increase(cc, loss, max_udp_payload_size);
     while (bytes_available >= cc->state.pico.bytes_to_mtu_increase) {
+        if (cc->cwnd_growth_limit != 0 && cc->cwnd >= cc->cwnd_growth_limit) {
+            bytes_available = 0;
+            break;
+        }
         bytes_available -= cc->state.pico.bytes_to_mtu_increase;
         quicly_cc_add_cwnd(&cc->cwnd, max_udp_payload_size);
         cc->state.pico.bytes_to_mtu_increase = calc_bytes_per_mtu_increase(cc, loss, max_udp_payload_size);
@@ -761,7 +765,7 @@ static void pico_on_acked(quicly_cc_t *cc, const quicly_loss_t *loss, uint32_t b
     cc->state.pico.bytes_to_mtu_increase -= bytes_available;
     assert(cc->state.pico.bytes_to_mtu_increase != 0);
 
-    if (abba_enabled(cc) && pre_cwnd >= cc->ssthresh) {
+    if (abba_enabled(cc) && cc->cwnd_growth_limit == 0 && pre_cwnd >= cc->ssthresh) {
         /* Keep the partially consumed Cuback interval even when acceleration supplies the larger window. */
         uint32_t accel_cwnd =
             abba_on_growth(&cc->state.pico.abba, pre_cwnd, cc->cwnd, bytes, &loss->rtt, cc->state.pico.cuback.cwnd_prior,
@@ -773,6 +777,8 @@ static void pico_on_acked(quicly_cc_t *cc, const quicly_loss_t *loss, uint32_t b
     }
 
 Cleanup:
+    if (cc->cwnd_growth_limit != 0 && cc->cwnd > cc->cwnd_growth_limit && cc->cwnd > pre_cwnd)
+        cc->cwnd = cc->cwnd_growth_limit > pre_cwnd ? cc->cwnd_growth_limit : pre_cwnd;
     if (pre_cwnd >= cc->ssthresh && cc->cwnd > pre_cwnd)
         cc->cwnd_increase_ca += cc->cwnd - pre_cwnd;
     if (cc->cwnd_maximum < cc->cwnd)

@@ -3728,6 +3728,7 @@ static void test_app_limited_growth(void)
         ok(transmit(server, client) == 1);
     }
     ok(client->egress.cc.cwnd == target);
+    ok(client->egress.cc.cwnd_maximum == target);
 
     /* without it, CWND does not grow */
     quic_ctx.egress[0].app_limited_growth = 0;

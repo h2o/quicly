@@ -6793,13 +6793,12 @@ static quicly_error_t handle_ack_frame(quicly_conn_t *conn, struct st_quicly_han
 
     /* app_limited_growth: let app-limited ACKs grow CWND up to the target; not applied to Cubic in congestion avoidance, which
      * would grow W_est beyond the target (its clock is stopped while app-limited) */
-    uint32_t app_growth_cap = 0;
     if (get_egress_context(conn)->app_limited_growth != 0 && bytes_acked != 0) {
         uint64_t target = app_growth_target(conn);
         if (!cc_limited && target > conn->egress.cc.cwnd &&
             !(conn->egress.cc.type == &quicly_cc_type_cubic && conn->egress.cc.cwnd >= conn->egress.cc.ssthresh)) {
             cc_limited = 1;
-            app_growth_cap = target < UINT32_MAX ? (uint32_t)target : UINT32_MAX;
+            conn->egress.cc.cwnd_growth_limit = target < UINT32_MAX ? (uint32_t)target : UINT32_MAX;
         }
     }
 
@@ -6808,8 +6807,7 @@ static quicly_error_t handle_ack_frame(quicly_conn_t *conn, struct st_quicly_han
                                       (uint32_t)(conn->egress.loss.sentmap.bytes_in_flight + bytes_acked), cc_limited,
                                       conn->egress.packet_number, conn->stash.now, conn->egress.max_udp_payload_size,
                                       conn->egress.ecn.state != QUICLY_ECN_OFF && is_l4s(conn) ? &ecn_counts : NULL);
-    if (app_growth_cap != 0 && conn->egress.cc.cwnd > app_growth_cap)
-        conn->egress.cc.cwnd = app_growth_cap;
+    conn->egress.cc.cwnd_growth_limit = 0;
     QUICLY_PROBE(QUICTRACE_CC_ACK, conn, conn->stash.now, &conn->egress.loss.rtt, conn->egress.cc.cwnd,
                  conn->egress.loss.sentmap.bytes_in_flight);
 
