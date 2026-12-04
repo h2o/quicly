@@ -1746,6 +1746,66 @@ static void test_setup_send_context(quicly_conn_t *conn, quicly_send_context_t *
 }
 
 /**
+ * sends `bytes` of stream data from `client` and has `server` acknowledge it, returning the bytes that were in flight
+ */
+static uint64_t send_burst_and_ack(quicly_conn_t *client, quicly_conn_t *server, quicly_stream_t *stream, size_t bytes)
+{
+    static const uint8_t zeros[65536] = {0};
+    assert(bytes <= sizeof(zeros));
+
+    ok(quicly_streambuf_egress_write(stream, zeros, bytes) == 0);
+    ok(transmit(client, server) > 0);
+    uint64_t inflight = client->egress.loss.sentmap.bytes_in_flight;
+    quic_now += QUICLY_DELAYED_ACK_TIMEOUT;
+    ok(transmit(server, client) > 0);
+    ok(client->egress.loss.sentmap.bytes_in_flight == 0);
+
+    return inflight;
+}
+
+/**
+ * With respect_app_limited, an app-limited flight grows CWND during slow start if it reaches half of CWND, but not in congestion
+ * avoidance.
+ */
+static void test_cc_limited_threshold(void)
+{
+    quicly_init_cc_t *saved_init_cc = quic_ctx.egress[0].cc.init_cc;
+    int saved_respect_app_limited = quic_ctx.egress[0].respect_app_limited;
+    quic_ctx.egress[0].cc.init_cc = &quicly_cc_reno_init;
+    quic_ctx.egress[0].respect_app_limited = 1;
+
+    quicly_conn_t *client, *server;
+    test_setup_connected_peers(&client, &server);
+    quicly_stream_t *stream;
+    ok(quicly_open_stream(client, &stream, 0) == 0);
+    uint32_t mtu = client->egress.max_udp_payload_size, cwnd = client->egress.cc.cwnd;
+    uint64_t inflight;
+    ok(cwnd < client->egress.cc.ssthresh);
+
+    /* in slow start, a flight below half of CWND does not grow it */
+    inflight = send_burst_and_ack(client, server, stream, cwnd / 2 - 2 * mtu);
+    ok(inflight < cwnd / 2);
+    ok(client->egress.cc.cwnd == cwnd);
+
+    /* in slow start, a flight of half of CWND or more grows it by the bytes acked */
+    inflight = send_burst_and_ack(client, server, stream, cwnd * 3 / 4);
+    ok(cwnd / 2 <= inflight && inflight < cwnd);
+    ok(cwnd + inflight - mtu < client->egress.cc.cwnd && client->egress.cc.cwnd <= cwnd + inflight);
+
+    /* in congestion avoidance, a flight that does not fill CWND does not grow it */
+    cwnd = client->egress.cc.cwnd;
+    client->egress.cc.ssthresh = cwnd;
+    inflight = send_burst_and_ack(client, server, stream, cwnd * 3 / 4);
+    ok(cwnd / 2 <= inflight && inflight < cwnd);
+    ok(client->egress.cc.cwnd == cwnd);
+
+    quicly_free(client);
+    quicly_free(server);
+    quic_ctx.egress[0].respect_app_limited = saved_respect_app_limited;
+    quic_ctx.egress[0].cc.init_cc = saved_init_cc;
+}
+
+/**
  * An ACK for the packet number to be assigned next acknowledges a packet that has never been sent, hence must be rejected (RFC 9000
  * Section 13.1).
  */
@@ -3753,6 +3813,7 @@ int main(int argc, char **argv)
     subtest("resume-sendrate", test_resume_sendrate);
     subtest("jumpstart-cwnd", test_jumpstart_cwnd);
     subtest("jumpstart", test_jumpstart);
+    subtest("cc-limited-threshold", test_cc_limited_threshold);
     subtest("ack-for-unsent-pn", test_ack_for_unsent_pn);
     subtest("datagram-frame-amplification-limit", test_datagram_frame_amplification_limit);
     subtest("datagram-frame-max-size", test_datagram_frame_max_size);

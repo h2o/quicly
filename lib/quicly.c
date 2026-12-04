@@ -391,8 +391,8 @@ struct st_quicly_conn_t {
         uint64_t pn_path_start;
         /**
          * ACKs for packets with PN below this value count as CC-limited. The value is UINT64_MAX while the sender is CC-limited, i.e.,
-         * after a send fills CWND, and is set to the next PN when the sender has room to send but nothing to send. See
-         * `enter_cc_limited` and `exit_cc_limited`.
+         * after a send fills CWND (or half of CWND, during slow start), and is set to the next PN when the sender has room to send
+         * but nothing to send. See `enter_cc_limited` and `exit_cc_limited`.
          */
         uint64_t cc_limited_end_pn;
         /**
@@ -1652,10 +1652,10 @@ static void update_rate_limit(quicly_conn_t *conn, int has_sendable_data, int se
 }
 
 /**
- * Called when a send leaves bytes in flight at or above CWND. Packets that are in flight or sent from now on count as CC-limited,
- * including those sent before CWND became full, as they are part of the flight that filled CWND. This also applies to packets sent
- * at a low rate after the sender became app-limited, if CWND becomes full before they are acknowledged; distinguishing them would
- * require tracking each period separately.
+ * Called when a send leaves bytes in flight at or above CWND, or, during slow start, at or above half of CWND. Packets that are in
+ * flight or sent from now on count as CC-limited, including those sent before the threshold was reached, as they are part of the
+ * flight that reached it. This also applies to packets sent at a low rate after the sender became app-limited, if the threshold is
+ * reached before they are acknowledged; distinguishing them would require tracking each period separately.
  */
 static void enter_cc_limited(quicly_conn_t *conn)
 {
@@ -1664,7 +1664,7 @@ static void enter_cc_limited(quicly_conn_t *conn)
 
 /**
  * Called when there is room to send but nothing to send. Packets already sent remain CC-limited (as they were sent or remained in
- * flight while CC-limited), but those sent from now on do not, until CWND becomes full again.
+ * flight while CC-limited), but those sent from now on do not, until bytes in flight reach the threshold again.
  */
 static void exit_cc_limited(quicly_conn_t *conn)
 {
@@ -6001,7 +6001,12 @@ Exit:
         update_send_alarm(conn, can_send_stream_data, s->path_index == 0);
         update_rate_limit(conn, can_send_stream_data, s->num_datagrams == s->max_datagrams,
                           pacer_can_send_at(conn) > conn->stash.now);
-        if (!restrict_sending && conn->egress.loss.sentmap.bytes_in_flight >= conn->egress.cc.cwnd) {
+        /* During slow start, the sender becomes CC-limited at half of CWND: had CWND been as large as a flight of at least that
+         * size, the flight would have filled CWND, and its ACKs would have grown CWND to twice the flight (cf. RFC 7661, Section
+         * 4.3). */
+        if (!restrict_sending &&
+            conn->egress.loss.sentmap.bytes_in_flight >=
+                (conn->egress.cc.cwnd < conn->egress.cc.ssthresh ? conn->egress.cc.cwnd / 2 : conn->egress.cc.cwnd)) {
             enter_cc_limited(conn);
         } else if (!can_send_stream_data) {
             exit_cc_limited(conn);
