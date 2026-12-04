@@ -731,8 +731,16 @@ static void pico_on_acked(quicly_cc_t *cc, const quicly_loss_t *loss, uint32_t b
         cc->state.pico.cuback.cwnd_prior = cubic_post_rapid_start_wmax(cc->cwnd, cc->rapid_start.by_ecn);
     }
 
-    if (!cc_limited)
-        goto Cleanup;
+    /* Slow start: an ACK that is not CC-limited grows CWND, crediting no more bytes than the room up to twice `max_inflight`. CWND
+     * as large as the largest flight would have been filled, and its ACKs would have grown CWND to twice the flight (cf.
+     * draft-ietf-ccwg-ratelimited-increase). */
+    if (!cc_limited) {
+        uint64_t limit = (uint64_t)cc->max_inflight * 2;
+        if (cc->cwnd >= cc->ssthresh || cc->cwnd >= limit)
+            goto Cleanup;
+        if (bytes > limit - cc->cwnd)
+            bytes = (uint32_t)(limit - cc->cwnd);
+    }
 
     /* Prague: handle CWND increase in its own way. */
     if (in_prague_ca(cc)) {
@@ -1015,7 +1023,8 @@ static void pico_on_late_ack(quicly_cc_t *cc, uint64_t pn, int64_t now)
 
 static void pico_on_sent(quicly_cc_t *cc, const quicly_loss_t *loss, uint32_t bytes, int64_t now)
 {
-    /* Unused */
+    if (cc->max_inflight < loss->sentmap.bytes_in_flight)
+        cc->max_inflight = (uint32_t)loss->sentmap.bytes_in_flight;
 }
 
 static void pico_init_pico_state(quicly_cc_t *cc)

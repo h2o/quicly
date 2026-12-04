@@ -287,6 +287,11 @@ typedef struct st_quicly_cc_t {
      */
     uint32_t ssthresh;
     /**
+     * Largest bytes in flight after sending a packet (maxFS of draft-ietf-ccwg-ratelimited-increase). During slow start, ACKs that
+     * are not CC-limited grow CWND by no more bytes than the room up to twice this value.
+     */
+    uint32_t max_inflight;
+    /**
      * Packet number indicating end of recovery period, if in recovery.
      */
     uint64_t recovery_end;
