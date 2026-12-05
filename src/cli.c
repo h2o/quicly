@@ -2114,12 +2114,16 @@ int main(int argc, char **argv)
         } else {
             cid_key_vec = ptls_iovec_init(cid_key, strlen(cid_key));
         }
-        ctx.cid_encryptor = quicly_new_default_cid_encryptor(
+        ptls_cipher_algorithm_t *cid_cipher = (ctx.transport_params.enable_multipath || ctx.transport_params.initial_max_path_id != 0)
+                                                  ? &ptls_openssl_aes128ecb
+                                                  :
 #if QUICLY_HAVE_FUSION
-            ptls_fusion_is_supported_by_cpu() ? &ptls_fusion_quiclb :
+                                                  (ptls_fusion_is_supported_by_cpu() ? &ptls_fusion_quiclb : &ptls_openssl_quiclb);
+#else
+                                                  &ptls_openssl_quiclb;
 #endif
-                                              &ptls_openssl_quiclb,
-            &ptls_openssl_aes128ecb, &ptls_openssl_sha256, cid_key_vec);
+        ctx.cid_encryptor =
+            quicly_new_default_cid_encryptor(cid_cipher, &ptls_openssl_aes128ecb, &ptls_openssl_sha256, cid_key_vec);
     }
     if (argc != 2) {
         fprintf(stderr, "missing host and port\n");

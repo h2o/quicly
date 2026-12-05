@@ -52,6 +52,7 @@ enum en_quicly_local_cid_state_t {
  */
 typedef struct st_quicly_local_cid_t {
     enum en_quicly_local_cid_state_t state;
+    uint32_t cid_gen;
     uint64_t sequence;
     quicly_cid_t cid;
     uint8_t stateless_reset_token[QUICLY_STATELESS_RESET_TOKEN_LEN];
@@ -59,12 +60,22 @@ typedef struct st_quicly_local_cid_t {
 } quicly_local_cid_t;
 
 /**
+ * shared per-connection CID slot and generation allocator
+ */
+typedef struct st_quicly_local_cid_alloc_t {
+    uint32_t *next_gen;
+    uint64_t in_use[4];
+    uint8_t next_tag;
+    uint8_t recycle_mode;
+} quicly_local_cid_alloc_t;
+
+/**
  * manages a list of connection IDs we issue to the remote peer
  */
 typedef struct st_quicly_local_cid_set_t {
     /**
      * Identifier of the connection used by quicly. Three tuple of (node_id, thread_id, master_id) is used to identify the
-     * connection. `path_id` is maintained by the "local_cid" module, and used for identifying each CID being issued.
+     * connection. `path_id` and `cid_gen` are maintained by the "local_cid" module to identify each issued CID.
      */
     quicly_cid_plaintext_t plaintext;
     /**
@@ -81,7 +92,7 @@ typedef struct st_quicly_local_cid_set_t {
     size_t _size;
     quicly_cid_encryptor_t *_encryptor;
     uint64_t _next_sequence;
-    uint8_t *_next_cid_tag;
+    quicly_local_cid_alloc_t *_tag_alloc;
     uint8_t _local_next_cid_tag;
     uint8_t _allow_empty;
     /**
@@ -103,7 +114,13 @@ typedef struct st_quicly_local_cid_set_t {
 void quicly_local_cid_init_set(quicly_local_cid_set_t *set, quicly_cid_encryptor_t *encryptor,
                                const quicly_cid_plaintext_t *new_cid);
 void quicly_local_cid_init_set_shared(quicly_local_cid_set_t *set, quicly_cid_encryptor_t *encryptor,
-                                      const quicly_cid_plaintext_t *new_cid, uint8_t *next_cid_tag, int allow_empty);
+                                      const quicly_cid_plaintext_t *new_cid, quicly_local_cid_alloc_t *tag_alloc, int allow_empty);
+void quicly_local_cid_clear(quicly_local_cid_set_t *set);
+static inline void quicly_local_cid_alloc_dispose(quicly_local_cid_alloc_t *alloc)
+{
+    free(alloc->next_gen);
+    *alloc = (quicly_local_cid_alloc_t){0};
+}
 /**
  * Maintains up to `size` CIDs available to the peer, issuing replacements as the peer retires them. The target can increase
  * up to QUICLY_LOCAL_ACTIVE_CONNECTION_ID_LIMIT.

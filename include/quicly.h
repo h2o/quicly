@@ -1406,6 +1406,10 @@ void quicly_free(quicly_conn_t *conn);
  */
 int quicly_get_path_stats(quicly_conn_t *conn, size_t path_index, quicly_path_stats_t *stats);
 /**
+ * invokes `cb` for each allocated primary path slot (`0 .. QUICLY_MAX_PATHS - 1`), stopping early if `cb` returns non-zero.
+ */
+int64_t quicly_foreach_path(quicly_conn_t *conn, void *thunk, int64_t (*cb)(void *thunk, const quicly_path_stats_t *stats));
+/**
  * opens an additional path (RFC 10069; client only)
  */
 quicly_error_t quicly_open_path(quicly_conn_t *conn, struct sockaddr *remote_addr, struct sockaddr *local_addr);

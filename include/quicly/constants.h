@@ -49,7 +49,19 @@ extern "C" {
 #ifndef QUICLY_DEFAULT_MAX_DATAGRAM_FRAME_PAYLOADS
 #define QUICLY_DEFAULT_MAX_DATAGRAM_FRAME_PAYLOADS 64
 #endif
-#define QUICLY_MAX_PATHS QUICLY_LOCAL_ACTIVE_CONNECTION_ID_LIMIT
+/* maximum concurrent multipath path spaces per connection */
+#ifndef QUICLY_MAX_PATHS
+#define QUICLY_MAX_PATHS 8
+#endif
+/* target local CIDs issued per open multipath path (1 active + 1 spare, RFC 10069) */
+#ifndef QUICLY_MP_LOCAL_CID_LIMIT
+#define QUICLY_MP_LOCAL_CID_LIMIT 2
+#endif
+/* maximum address tuples retained per path space (1 active + candidates) */
+#ifndef QUICLY_MAX_PATH_ADDRESSES
+#define QUICLY_MAX_PATH_ADDRESSES 2
+#endif
+#define QUICLY_MAX_MP_PATH_ID UINT32_MAX
 #define QUICLY_MIN_ACTIVE_CONNECTION_ID_LIMIT 2
 #define QUICLY_DEFAULT_MAX_UDP_PAYLOAD_SIZE 65527
 #define QUICLY_MIN_CLIENT_INITIAL_SIZE 1200

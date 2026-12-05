@@ -249,10 +249,10 @@ static void test_rotate_shared_tags(void)
 {
     quicly_local_cid_set_t set;
     static const quicly_cid_plaintext_t plaintext = {0};
-    uint8_t shared_tag = QUICLY_MAX_PATH_ID - 7;
+    quicly_local_cid_alloc_t shared_alloc = {.next_tag = QUICLY_MAX_PATH_ID - 7};
     int pending, exhausted;
 
-    quicly_local_cid_init_set_shared(&set, &test_generational_encryptor, &plaintext, &shared_tag, 1);
+    quicly_local_cid_init_set_shared(&set, &test_generational_encryptor, &plaintext, &shared_alloc, 1);
     quicly_local_cid_set_size(&set, 2);
     send_and_ack_all(&set);
     ++test_key_generation;
@@ -269,8 +269,89 @@ static void test_rotate_shared_tags(void)
     /* Two unused global tags remain, fewer than the three live CIDs on this path. */
     ++test_key_generation;
     ok(!quicly_local_cid_rotate(&set, &exhausted) && exhausted);
-    ok(shared_tag == QUICLY_MAX_PATH_ID - 2);
+    ok(shared_alloc.next_tag == QUICLY_MAX_PATH_ID - 2);
     ok(set.retire_prior_to == 2);
+    quicly_local_cid_alloc_dispose(&shared_alloc);
+}
+
+static void gen_encrypt_cid(struct st_quicly_cid_encryptor_t *self, quicly_cid_t *encrypted, void *stateless_reset_token,
+                            const quicly_cid_plaintext_t *plaintext)
+{
+    (void)self;
+    quicly_encode32(encrypted->cid, (uint32_t)plaintext->node_id);
+    quicly_encode32(encrypted->cid + 4, plaintext->cid_gen);
+    quicly_encode32(encrypted->cid + 8, plaintext->master_id);
+    quicly_encode32(encrypted->cid + 12, (plaintext->thread_id << 8) | plaintext->path_id);
+    encrypted->len = 16;
+    if (stateless_reset_token != NULL)
+        memcpy(stateless_reset_token, encrypted->cid, 16);
+}
+
+static size_t gen_decrypt_cid(struct st_quicly_cid_encryptor_t *self, quicly_cid_plaintext_t *plaintext, const void *encrypted,
+                              size_t len)
+{
+    (void)self;
+    const uint8_t *p = encrypted;
+    if (len != 0 && len != 16)
+        return SIZE_MAX;
+    plaintext->node_id = quicly_decode32(&p);
+    plaintext->cid_gen = quicly_decode32(&p);
+    plaintext->master_id = quicly_decode32(&p);
+    plaintext->thread_id = quicly_decode24(&p);
+    plaintext->path_id = *p++;
+    return 16;
+}
+
+static quicly_cid_encryptor_t test_recycle_encryptor = {
+    .encrypt_cid = gen_encrypt_cid,
+    .decrypt_cid = gen_decrypt_cid,
+    .get_key_generation = get_key_generation,
+};
+
+static void test_recycle_slots_with_cid_gen(void)
+{
+    quicly_local_cid_set_t set;
+    quicly_local_cid_alloc_t alloc = {0};
+    quicly_cid_plaintext_t pt = {.master_id = 0x11223344, .thread_id = 0x5566, .node_id = 0x778899aa};
+    uint8_t seen_cids[600][16];
+    size_t seen_count = 0;
+    int pending, exhausted;
+
+    quicly_local_cid_init_set_shared(&set, &test_recycle_encryptor, &pt, &alloc, 0);
+    ok(quicly_local_cid_set_size(&set, NUM_CIDS));
+    send_and_ack_all(&set);
+    for (size_t i = 0; i < PTLS_ELEMENTSOF(set.cids); ++i) {
+        if (set.cids[i].state != QUICLY_LOCAL_CID_STATE_IDLE)
+            memcpy(seen_cids[seen_count++], set.cids[i].cid.cid, 16);
+    }
+
+    /* retire and replace 550 CIDs (> 2x QUICLY_MAX_PATH_ID); every wire CID must remain unique */
+    for (uint64_t seq = 0; seq < 550; ++seq) {
+        ok(quicly_local_cid_retire(&set, seq, &pending, &exhausted) == 0 && pending && !exhausted);
+        memcpy(seen_cids[seen_count++], set.cids[0].cid.cid, 16);
+        send_and_ack_all(&set);
+    }
+    ++test_key_generation;
+    ok(quicly_local_cid_rotate(&set, &exhausted) && !exhausted);
+    for (size_t i = 0; i < PTLS_ELEMENTSOF(set.cids); ++i) {
+        if (set.cids[i].state == QUICLY_LOCAL_CID_STATE_PENDING)
+            memcpy(seen_cids[seen_count++], set.cids[i].cid.cid, 16);
+    }
+    ok(seen_count == 550 + NUM_CIDS * 2);
+    int all_unique = 1;
+    for (size_t i = 0; i < seen_count && all_unique; ++i) {
+        for (size_t j = i + 1; j < seen_count; ++j) {
+            if (memcmp(seen_cids[i], seen_cids[j], 16) == 0) {
+                all_unique = 0;
+                break;
+            }
+        }
+    }
+    ok(all_unique);
+
+    quicly_local_cid_clear(&set);
+    ok(alloc.in_use[0] == 0 && alloc.in_use[1] == 0 && alloc.in_use[2] == 0 && alloc.in_use[3] == 0);
+    quicly_local_cid_alloc_dispose(&alloc);
 }
 
 static void test_rotate_upon_key_change_during_encryption(void)
@@ -412,12 +493,13 @@ void test_local_cid(void)
 
     /* alternate paths may retire their final CID without closing the connection */
     quicly_local_cid_set_t alt_set;
-    uint8_t shared_tag = 250;
-    quicly_local_cid_init_set_shared(&alt_set, &test_encryptor, &cid_plaintext, &shared_tag, 1);
+    quicly_local_cid_alloc_t shared_alloc = {.next_tag = 250};
+    quicly_local_cid_init_set_shared(&alt_set, &test_encryptor, &cid_plaintext, &shared_alloc, 1);
     ok(quicly_local_cid_set_size(&alt_set, NUM_CIDS) != 0);
     for (uint64_t seq = 0; seq < 5; ++seq)
         ok(quicly_local_cid_retire(&alt_set, seq, &has_pending, &exhausted) == 0);
     ok(!has_pending);
+    quicly_local_cid_alloc_dispose(&shared_alloc);
 
     /* create a set with a NULL CID encryptor */
     quicly_local_cid_set_t empty_set;
@@ -458,4 +540,5 @@ void test_local_cid(void)
     subtest("rotate-exhaustion", test_rotate_exhaustion);
     subtest("rotate-upon-key-change-during-encryption", test_rotate_upon_key_change_during_encryption);
     subtest("retire-without-replacement", test_retire_without_replacement);
+    subtest("recycle-slots-with-cid-gen", test_recycle_slots_with_cid_gen);
 }
