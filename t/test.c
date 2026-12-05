@@ -6734,24 +6734,42 @@ static void reset_and_abandon_on_send_emit(quicly_stream_t *stream, size_t off, 
 }
 
 static int policy_abandon_on_check;
+static int policy_abandon_arm_in_sched;
+static int policy_standby_path0_rejects_data;
 
 static int abandon_in_can_send_data_cb(quicly_path_scheduler_t *sched, quicly_conn_t *conn, size_t path_index)
 {
     if (policy_abandon_on_check && path_index == 1 && quicly_is_path_available(conn, 1)) {
         policy_abandon_on_check = 0;
-        ok(quicly_abandon_path(conn, 1, QUICLY_PATH_ABANDON_ERROR_APPLICATION) == 0);
-        return 1;
+        ok(quicly_abandon_path(conn, conn->path_spaces[path_index]->path_id, QUICLY_PATH_ABANDON_ERROR_APPLICATION) == 0);
+        return 0;
     }
+    if (policy_standby_path0_rejects_data && path_index == 0)
+        return 0;
     return 1;
 }
 
 static quicly_error_t policy_abandon_sched_do_send(quicly_path_scheduler_t *sched, quicly_conn_t *conn, quicly_send_context_t *s)
 {
+    if (policy_abandon_arm_in_sched && quicly_is_path_available(conn, 1)) {
+        policy_abandon_arm_in_sched = 0;
+        policy_abandon_on_check = 1;
+    }
     size_t sent = 0;
     quicly_error_t ret = quicly_send_on_path(conn, s, 1, &sent);
     if (ret != 0 || sent != 0)
         return ret;
     return quicly_send_on_path(conn, s, 0, NULL);
+}
+
+static quicly_error_t arm_and_run_default_sched_do_send(quicly_path_scheduler_t *sched, quicly_conn_t *conn,
+                                                        quicly_send_context_t *s)
+{
+    if (policy_abandon_arm_in_sched) {
+        policy_abandon_arm_in_sched = 0;
+        policy_abandon_on_check = 1;
+    }
+    return default_path_scheduler_do_send(sched, conn, s);
 }
 
 static int preselect_capacity_checked;
@@ -6929,9 +6947,11 @@ static void test_multipath_abandon_during_send(void)
         ok(quicly_streambuf_egress_write(s1, "fallback", 8) == 0);
         ok(quicly_streambuf_egress_shutdown(s1) == 0);
 
-        policy_abandon_on_check = 1;
+        policy_standby_path0_rejects_data = 0;
+        policy_abandon_on_check = 0;
+        policy_abandon_arm_in_sched = 1;
         multipath_run(client, server, 40, 20000, 10000);
-        ok(policy_abandon_on_check == 0);
+        ok(policy_abandon_arm_in_sched == 0 && policy_abandon_on_check == 0);
         ok(server->super.stats.num_frames_received.path_abandon >= 1);
         ok(quicly_sendstate_transfer_complete(&s1->sendstate));
 
@@ -6964,6 +6984,95 @@ static void test_multipath_abandon_during_send(void)
         ok(preselect_capacity_checked == 1);
         ok(quicly_sendstate_transfer_complete(&s1->sendstate));
 
+        quicly_free(client);
+        quicly_free(server);
+        quicly_free_default_cid_encryptor(quic_ctx.cid_encryptor);
+        quic_ctx = saved_ctx;
+    }
+
+    /* case 6: policy callback abandoning path 1 while path 0 rejects data still reports due control work in
+     * quicly_get_first_timeout and emits PATH_ABANDON via maintenance */
+    {
+        static quicly_path_scheduler_t default_with_policy = {
+            .do_send = arm_and_run_default_sched_do_send,
+            .can_send_data = abandon_in_can_send_data_cb,
+        };
+        quicly_conn_t *client, *server;
+        quicly_context_t saved_ctx = setup_multipath_regression_peers_limit(&client, &server, 0, 3);
+        quic_ctx.transport_params.max_datagram_frame_size = 1200;
+        quic_ctx.receive_datagram_frame = &receive_datagram_frame;
+        quicly_free(client);
+        quicly_free(server);
+        test_setup_connected_peers(&client, &server);
+        get_path(client, 0)->address.local = get_path(client, 0)->address.remote = fake_address;
+        get_path(server, 0)->address.local = get_path(server, 0)->address.remote = fake_address;
+        quic_ctx.path_scheduler = &default_with_policy;
+        policy_standby_path0_rejects_data = 0;
+        policy_abandon_on_check = 0;
+        policy_abandon_arm_in_sched = 0;
+        open_multipath_test_path(client);
+        struct sockaddr_in remote2 = loopback_addr(10001), local2 = loopback_addr(20001);
+        ok(quicly_open_path(client, (struct sockaddr *)&remote2, (struct sockaddr *)&local2) == 0);
+        multipath_run(client, server, 25, -1, -1);
+        ok(quicly_is_path_available(client, 1) && quicly_is_path_available(client, 2));
+
+        /* 6a: abandon path 1 inside quicly_get_first_timeout while path 0 rejects data */
+        ptls_iovec_t dg = ptls_iovec_init("ping", 4);
+        quicly_send_datagram_frames(client, &dg, 1);
+        policy_standby_path0_rejects_data = 1;
+        policy_abandon_on_check = 1;
+        ok(quicly_get_first_timeout(client) <= quic_now);
+        ok(policy_abandon_on_check == 0 && !quicly_is_path_available(client, 1));
+        multipath_run(client, server, 30, 20000, 10000);
+        ok(server->super.stats.num_frames_received.path_abandon >= 1);
+
+        /* 6b: abandon path 2 inside default_path_scheduler_do_send while path 0 rejects data; trailing maintenance emits
+         * PATH_ABANDON immediately */
+        ok(quicly_abandon_path(client, 2, QUICLY_PATH_ABANDON_ERROR_APPLICATION) == 0 || !quicly_is_path_available(client, 2));
+        struct sockaddr_in remote3 = loopback_addr(10002), local3 = loopback_addr(20002);
+        server->super.local.max_path_id = 4;
+        client->super.remote.max_path_id = 4;
+        policy_standby_path0_rejects_data = 0;
+        multipath_run(client, server, 15, -1, -1);
+        ok(quicly_open_path(client, (struct sockaddr *)&remote3, (struct sockaddr *)&local3) == 0);
+        multipath_run(client, server, 25, -1, -1);
+        size_t p3_slot = find_path_space_slot(client, find_path_space_by_id(client, 3));
+        ok(p3_slot != SIZE_MAX && quicly_is_path_available(client, p3_slot));
+        uint64_t prev_abandoned_rcvd = server->super.stats.num_frames_received.path_abandon;
+
+        /* arm abandonment inside default_path_scheduler_do_send by temporarily swapping path 3 into slot 1 after expiry or testing
+         * via slot 1 after reopening */
+        policy_standby_path0_rejects_data = 0;
+        quic_now += 5000;
+        multipath_run(client, server, 5, -1, -1);
+        server->super.local.max_path_id = 6;
+        client->super.remote.max_path_id = 6;
+        multipath_run(client, server, 10, -1, -1);
+        struct sockaddr_in remote4 = loopback_addr(10003), local4 = loopback_addr(20003);
+        ok(quicly_open_path(client, (struct sockaddr *)&remote4, (struct sockaddr *)&local4) == 0);
+        multipath_run(client, server, 25, -1, -1);
+        ok(quicly_is_path_available(client, 1));
+        ok(quicly_abandon_path(client, 3, QUICLY_PATH_ABANDON_ERROR_APPLICATION) == 0);
+        multipath_run(client, server, 20, -1, -1);
+        prev_abandoned_rcvd = server->super.stats.num_frames_received.path_abandon;
+
+        quicly_send_datagram_frames(client, &dg, 1);
+        policy_standby_path0_rejects_data = 1;
+        policy_abandon_arm_in_sched = 1;
+        quicly_address_t dest, src;
+        struct iovec dgrams[4];
+        uint8_t buf[6000];
+        size_t num_dgrams = PTLS_ELEMENTSOF(dgrams);
+        ok(quicly_send(client, &dest, &src, dgrams, &num_dgrams, buf, sizeof(buf)) == 0);
+        ok(policy_abandon_arm_in_sched == 0 && policy_abandon_on_check == 0);
+        ok(num_dgrams == 1 && ntohs(src.sin.sin_port) == 0);
+        quicly_decoded_packet_t decoded[4];
+        size_t num_pkts = decode_packets(decoded, dgrams, num_dgrams);
+        for (size_t i = 0; i < num_pkts; ++i)
+            ok(quicly_receive(server, &dest.sa, &src.sa, decoded + i) == 0);
+        ok(server->super.stats.num_frames_received.path_abandon > prev_abandoned_rcvd);
+
+        policy_standby_path0_rejects_data = 0;
         quicly_free(client);
         quicly_free(server);
         quicly_free_default_cid_encryptor(quic_ctx.cid_encryptor);

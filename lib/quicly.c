@@ -5513,14 +5513,23 @@ static unsigned preferred_datagram_rank(quicly_conn_t *conn, size_t required_spa
     return rank;
 }
 
-static int unbound_datagram_ready_on_path(quicly_conn_t *conn, size_t path_index, unsigned preferred_rank)
+static uint64_t count_abandoned_path_ids(const quicly_conn_t *conn)
+{
+    uint64_t total = 0;
+    for (size_t i = 0; i < conn->abandoned_paths.num_ranges; ++i)
+        total += conn->abandoned_paths.ranges[i].end - conn->abandoned_paths.ranges[i].start;
+    return total;
+}
+
+static int unbound_datagram_ready_on_path(quicly_conn_t *conn, size_t path_index, unsigned preferred_rank, int can_send_data)
 {
     const quicly_datagram_queue_t *q = &conn->egress.datagram_frame_payloads;
     if (!should_send_datagram_queue(conn, q))
         return 0;
     size_t max_conn = conn_max_datagram_frame_space(conn);
     size_t path_space = path_max_datagram_frame_space(conn, path_index);
-    int can_send_data = application_path_can_send_data(conn, path_index, preferred_rank);
+    if (can_send_data < 0)
+        can_send_data = application_path_can_send_data(conn, path_index, preferred_rank);
     struct st_quicly_conn_path_t *path = get_path(conn, path_index);
     if (conn->super.state >= QUICLY_STATE_CLOSING || path == NULL || path->abandoned || path->path_space->abandon_deferred)
         return 0;
@@ -5544,6 +5553,7 @@ static int unbound_datagram_ready_on_path(quicly_conn_t *conn, size_t path_index
 
 int64_t quicly_get_first_timeout(quicly_conn_t *conn)
 {
+Restart:
     if (conn->super.state >= QUICLY_STATE_CLOSING) {
         int64_t at = conn->connection_close.close_end_at;
         if (conn->connection_close.send_close_at < at) {
@@ -5614,6 +5624,7 @@ int64_t quicly_get_first_timeout(quicly_conn_t *conn)
         if (handshake_at < at)
             at = handshake_at;
     }
+    uint64_t abandoned_before = count_abandoned_path_ids(conn);
     size_t max_ps = is_mp ? PTLS_ELEMENTSOF(conn->path_spaces) : 1;
     int can_return_ack = 0, scheduler_ready = -1, validation_ready = path_validation_ready(conn);
     unsigned preferred_rank = is_mp ? preferred_path_rank(conn) : 0;
@@ -5648,14 +5659,27 @@ int64_t quicly_get_first_timeout(quicly_conn_t *conn)
                 can_return_ack = 1;
             if (path->probe_only || !path_is_validated(path))
                 continue;
+            int can_send_data = -1;
             int has_work = path_has_pending_control(conn, i) ||
-                           should_send_datagram_queue(conn, &ps->recovery->datagram_frame_payloads) ||
-                           unbound_datagram_ready_on_path(conn, i, preferred_rank);
+                           should_send_datagram_queue(conn, &ps->recovery->datagram_frame_payloads);
+            if (!has_work && should_send_datagram_queue(conn, &conn->egress.datagram_frame_payloads)) {
+                can_send_data = application_path_can_send_data(conn, i, preferred_rank);
+                if (conn->super.state >= QUICLY_STATE_CLOSING || count_abandoned_path_ids(conn) != abandoned_before)
+                    goto Restart;
+                has_work = unbound_datagram_ready_on_path(conn, i, preferred_rank, can_send_data);
+            }
             if (!has_work) {
                 if (scheduler_ready == -1)
                     scheduler_ready = scheduler_can_send(conn);
-                if (scheduler_ready && application_path_can_send_data(conn, i, preferred_rank))
-                    has_work = 1;
+                if (scheduler_ready) {
+                    if (can_send_data < 0) {
+                        can_send_data = application_path_can_send_data(conn, i, preferred_rank);
+                        if (conn->super.state >= QUICLY_STATE_CLOSING || count_abandoned_path_ids(conn) != abandoned_before)
+                            goto Restart;
+                    }
+                    if (can_send_data)
+                        has_work = 1;
+                }
             }
             if (has_work) {
                 int64_t pacer_at = path_ordinary_send_at(conn, path);
@@ -8091,11 +8115,11 @@ static quicly_error_t do_send(quicly_conn_t *conn, quicly_send_context_t *s)
                         goto Exit;
                     unsigned dg_pref =
                         quicly_is_multipath(conn) && !has_application_data_policy(conn) ? preferred_path_rank(conn) : 0;
-                    if ((!s->suppress_streams || unbound_datagram_ready_on_path(conn, s->path_index, dg_pref)) &&
+                    if ((!s->suppress_streams || unbound_datagram_ready_on_path(conn, s->path_index, dg_pref, -1)) &&
                         should_send_datagram_queue(conn, &conn->egress.datagram_frame_payloads) &&
                         (ret = emit_datagram_queue(conn, s, &conn->egress.datagram_frame_payloads, &conn_dgrams_consumed, 1)) != 0)
                         goto Exit;
-                    if (send_ps->abandon_deferred || path->abandoned)
+                    if (conn->super.state >= QUICLY_STATE_CLOSING || send_ps->abandon_deferred || path->abandoned)
                         goto Exit;
                 }
                 if (min_packets_to_send != 0) {
@@ -8547,7 +8571,7 @@ static int builtin_path_has_work(quicly_conn_t *conn, size_t path_index, unsigne
     if (conn->super.state >= QUICLY_STATE_CLOSING || !quicly_is_path_available(conn, path_index))
         return 0;
     struct st_quicly_conn_path_t *path = get_path(conn, path_index);
-    return can_send_data || unbound_datagram_ready_on_path(conn, path_index, preferred_rank) ||
+    return can_send_data || unbound_datagram_ready_on_path(conn, path_index, preferred_rank, can_send_data) ||
            should_send_datagram_queue(conn, &path->path_space->recovery->datagram_frame_payloads);
 }
 
@@ -8558,11 +8582,18 @@ static quicly_error_t default_path_scheduler_do_send(struct st_quicly_path_sched
         return quicly_send_on_path(conn, s, 0, NULL);
 
     quicly_error_t ret;
+Restart:
+    if (conn->super.state >= QUICLY_STATE_CLOSING)
+        return 0;
+    uint64_t abandoned_before = count_abandoned_path_ids(conn);
     unsigned preferred_rank = preferred_path_rank(conn);
     size_t paths[QUICLY_MAX_PATH_SPACES], count = 0;
-    for (size_t i = 0; i < QUICLY_MAX_PATH_SPACES; ++i)
+    for (size_t i = 0; i < QUICLY_MAX_PATH_SPACES; ++i) {
         if (builtin_path_has_work(conn, i, preferred_rank))
             paths[count++] = i;
+        if (conn->super.state >= QUICLY_STATE_CLOSING || count_abandoned_path_ids(conn) != abandoned_before)
+            goto Restart;
+    }
 
     /* order by min-RTT, preferring measured RTTs over initial estimates */
     for (size_t i = 0; i + 1 < count; ++i) {
@@ -8847,6 +8878,10 @@ quicly_error_t quicly_send(quicly_conn_t *conn, quicly_address_t *dest, quicly_a
         quicly_path_scheduler_t *sched =
             conn->super.ctx->path_scheduler != NULL ? conn->super.ctx->path_scheduler : &quicly_default_path_scheduler;
         if ((ret = sched->do_send(sched, conn, &s)) != 0)
+            goto Exit;
+        if (conn->super.state >= QUICLY_STATE_CLOSING)
+            goto Exit;
+        if (s.num_datagrams == 0 && (ret = send_path_maintenance(conn, &s)) != 0)
             goto Exit;
     } else {
         ret = 0;
