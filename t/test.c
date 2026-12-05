@@ -1807,7 +1807,7 @@ static void test_rotate_local_cids_upon_key_change(void)
 
     /* the CIDs are rotated when the server sends packets, and the client switches to the new ones, whose tags start at
      * the next unused tag at the moment the key changes */
-    uint64_t first_new_tag = server->next_local_cid_tag;
+    uint64_t first_new_tag = server->cid_tag_alloc.next_tag;
     ++rotating_key_generation;
     send_and_get_dcid_path_id(server, client);
     exchange_until_idle(client, server);
@@ -1846,7 +1846,7 @@ static void test_rotate_local_cids_multipath(void)
     /* The unused secondary path has one advertised CID. Its next sequence is independent of the shared CID tag counter. */
     quicly_local_cid_set_t *set = &server->path_spaces[1]->local_cid_set;
     uint64_t next_sequence = set->_next_sequence;
-    ok(next_sequence == 1 && server->next_local_cid_tag > next_sequence);
+    ok(next_sequence == 1 && server->cid_tag_alloc.next_tag > next_sequence);
     ++rotating_key_generation;
     send_and_get_dcid_path_id(server, client);
     exchange_until_idle(client, server);
@@ -5479,13 +5479,13 @@ static void test_multipath_lifecycle(void)
     {
         quic_ctx.cid_encryptor = new_test_mp_encryptor();
         quicly_context_t c_ctx = quic_ctx, s_ctx = quic_ctx;
-        c_ctx.transport_params.initial_max_path_id = 2;
-        s_ctx.transport_params.initial_max_path_id = QUICLY_LOCAL_ACTIVE_CONNECTION_ID_LIMIT;
+        c_ctx.transport_params.initial_max_path_id = QUICLY_MAX_PATH_SPACES - 2;
+        s_ctx.transport_params.initial_max_path_id = QUICLY_MAX_PATH_SPACES;
         quicly_conn_t *client, *server;
         setup_asymmetric_peers(&client, &server, &c_ctx, &s_ctx, 1, 1);
-        /* fill server's remaining secondary slots, then client sends CID for next path while client's max_path_id is 2 */
+        /* fill server's remaining secondary slots, then client sends CID for next path while client's max_path_id is lower */
         uint8_t token[16] = {0};
-        for (uint32_t pid = 3; pid <= QUICLY_MAX_PATH_SPACES; ++pid)
+        for (uint32_t pid = QUICLY_MAX_PATH_SPACES - 1; pid <= QUICLY_MAX_PATH_SPACES; ++pid)
             deliver_multipath_cid(client, server, 0, pid, 0, 0, token);
         ok(server->retired_path_abandon != NULL && server->retired_path_abandon->path_id == QUICLY_MAX_PATH_SPACES);
         multipath_run(client, server, 10, -1, -1);
@@ -5495,7 +5495,7 @@ static void test_multipath_lifecycle(void)
         client->super.local.max_path_id = QUICLY_MAX_PATH_SPACES;
         client->egress.max_path_id = QUICLY_SENDER_STATE_SEND;
         client->egress.pending_flows |= QUICLY_PENDING_FLOW_OTHERS_BIT;
-        multipath_run(client, server, 20, -1, -1);
+        multipath_run(client, server, 30, -1, -1);
         ok(quicly_get_state(client) == QUICLY_STATE_CONNECTED && server->retired_path_abandon == NULL);
         ok(path_id_is_abandoned(client, QUICLY_MAX_PATH_SPACES));
         deliver_multipath_cid(client, server, 0, QUICLY_MAX_PATH_SPACES + 1, 0, 0, token);
@@ -5607,31 +5607,29 @@ static void test_multipath_scheduling(void)
         test_rr_next_path_index = 0;
         quic_ctx.path_scheduler = &test_round_robin_path_scheduler;
         quicly_conn_t *client, *server;
-        quicly_context_t saved =
-            setup_multipath_regression_peers_limit(&client, &server, 0, QUICLY_LOCAL_ACTIVE_CONNECTION_ID_LIMIT);
-        struct sockaddr_in remotes[QUICLY_LOCAL_ACTIVE_CONNECTION_ID_LIMIT - 1],
-            locals[QUICLY_LOCAL_ACTIVE_CONNECTION_ID_LIMIT - 1];
+        quicly_context_t saved = setup_multipath_regression_peers_limit(&client, &server, 0, QUICLY_MAX_PATH_SPACES);
+        struct sockaddr_in remotes[QUICLY_MAX_PATH_SPACES - 1], locals[QUICLY_MAX_PATH_SPACES - 1];
         for (size_t i = 0; i < PTLS_ELEMENTSOF(remotes); ++i) {
             remotes[i] = loopback_addr((uint16_t)(10000 + i));
             locals[i] = loopback_addr((uint16_t)(20000 + i));
             ok(quicly_open_path(client, (struct sockaddr *)&remotes[i], (struct sockaddr *)&locals[i]) == 0);
         }
-        multipath_run(client, server, 5 * QUICLY_LOCAL_ACTIVE_CONNECTION_ID_LIMIT, -1, -1);
-        uint64_t sent_before[QUICLY_LOCAL_ACTIVE_CONNECTION_ID_LIMIT];
-        for (size_t i = 0; i < QUICLY_LOCAL_ACTIVE_CONNECTION_ID_LIMIT; ++i) {
+        multipath_run(client, server, 5 * QUICLY_MAX_PATH_SPACES, -1, -1);
+        uint64_t sent_before[QUICLY_MAX_PATH_SPACES];
+        for (size_t i = 0; i < QUICLY_MAX_PATH_SPACES; ++i) {
             ok(quicly_is_path_available(client, i) && quicly_is_path_available(server, i));
             sent_before[i] = client->path_spaces[i]->recovery->num_packets.sent;
         }
         quicly_stream_t *stream;
         ok(quicly_open_stream(client, &stream, 0) == 0);
-        for (size_t i = 0; i < 5 * QUICLY_LOCAL_ACTIVE_CONNECTION_ID_LIMIT; ++i) {
+        for (size_t i = 0; i < 5 * QUICLY_MAX_PATH_SPACES; ++i) {
             quicly_streambuf_egress_write(stream, "hello multipath test", 20);
             multipath_round(client, server, -1, -1);
         }
-        for (size_t i = 0; i < QUICLY_LOCAL_ACTIVE_CONNECTION_ID_LIMIT; ++i)
+        for (size_t i = 0; i < QUICLY_MAX_PATH_SPACES; ++i)
             ok(client->path_spaces[i]->recovery->num_packets.sent > sent_before[i]);
         size_t ignored;
-        ok(open_path(client, &ignored, QUICLY_LOCAL_ACTIVE_CONNECTION_ID_LIMIT, (struct sockaddr *)&remotes[0],
+        ok(open_path(client, &ignored, QUICLY_MAX_PATH_SPACES, (struct sockaddr *)&remotes[0],
                      (struct sockaddr *)&locals[0]) == QUICLY_ERROR_PACKET_IGNORED);
         free_multipath_regression_peers(client, server, saved);
         quic_ctx = orig;
@@ -6150,7 +6148,7 @@ static void test_multipath_custom_recovery(void)
         size_t map_capacity = f.server->local_cid_path_map_capacity;
         ok(map_capacity == 16);
         uint8_t old_tag = f.server->path_spaces[0]->local_cid_set.cids[0].cid_tag;
-        f.server->next_local_cid_tag = (uint8_t)(map_capacity + 1);
+        f.server->cid_tag_alloc.next_tag = (uint8_t)(map_capacity + 1);
         ok(alloc_path_space(f.server, 2, QUICLY_MAX_PATH_ID) == 0);
         ok(f.server->local_cid_path_map_capacity == 2 * map_capacity);
         uint32_t resolved_pid = UINT32_MAX;
@@ -6177,6 +6175,8 @@ static void test_multipath_custom_recovery(void)
            QUICLY_ERROR_PACKET_IGNORED);
 
         /* server PATH_RESPONSE on a path-0 candidate tuple must not append PING */
+        uint8_t p0_srt[16] = {9};
+        deliver_multipath_cid(f.client, f.server, 0, 0, QUICLY_MP_LOCAL_CID_LIMIT, 1, p0_srt);
         size_t p0_cand = encode_flat_path_index(0, 1);
         lock_now(f.server, 0);
         if (get_path(f.server, p0_cand) != NULL)
@@ -6331,7 +6331,7 @@ static void test_multipath_custom_recovery(void)
         f.client->super.ctx->path_scheduler = saved_sched;
 
         /* retiring path zero's final CID on another active path succeeds after tag exhaustion, while connection-last fails */
-        f.server->next_local_cid_tag = QUICLY_MAX_PATH_ID;
+        f.server->cid_tag_alloc.next_tag = QUICLY_MAX_PATH_ID;
         size_t p0_sz = quicly_local_cid_get_size(&f.server->path_spaces[0]->local_cid_set);
         while (path_space_has_local_cid(f.server->path_spaces[0])) {
             uint64_t seq = UINT64_MAX;
@@ -6393,6 +6393,189 @@ static void test_lossy_isolated(void)
     test_lossy();
     ptls_cipher_free(test_random_cipher);
     test_random_cipher = saved;
+}
+
+struct st_test_foreach_path_ctx_t {
+    uint32_t seen_ids[QUICLY_MAX_PATHS];
+    size_t count;
+    size_t stop_after;
+};
+
+static int64_t collect_foreach_path_cb(void *_ctx, const quicly_path_stats_t *st)
+{
+    struct st_test_foreach_path_ctx_t *ctx = _ctx;
+    ctx->seen_ids[ctx->count++] = st->path_id;
+    return ctx->stop_after != 0 && ctx->count >= ctx->stop_after ? 42 : 0;
+}
+
+static void record_unique_cid(uint8_t (*cids)[20], uint8_t *cid_lens, uint8_t (*srts)[16], size_t *count, size_t cap,
+                              const quicly_local_cid_t *lc, int *collision)
+{
+    for (size_t i = 0; i < *count; ++i) {
+        if ((cid_lens[i] == lc->cid.len && memcmp(cids[i], lc->cid.cid, lc->cid.len) == 0) ||
+            memcmp(srts[i], lc->stateless_reset_token, 16) == 0) {
+            *collision = 1;
+            return;
+        }
+    }
+    assert(*count < cap);
+    memcpy(cids[*count], lc->cid.cid, lc->cid.len);
+    cid_lens[*count] = lc->cid.len;
+    memcpy(srts[*count], lc->stateless_reset_token, 16);
+    ++(*count);
+}
+
+static void test_multipath_scaling_and_churn(void)
+{
+    int64_t saved_now = quic_now;
+    quicly_context_t saved_ctx = quic_ctx;
+    static const char key[] = "0123456789abcdef";
+
+    /* decoupled limits: multipath targets 2 issued CIDs on open paths and 1 on unopened, while accepting 4 remote CIDs */
+    {
+        quic_ctx.transport_params.initial_max_path_id = 3;
+        quic_ctx.cid_encryptor = quicly_new_default_cid_encryptor(&ptls_openssl_aes128ecb, &ptls_openssl_aes128ecb,
+                                                                  &ptls_openssl_sha256, ptls_iovec_init(key, sizeof(key) - 1));
+        quicly_conn_t *client, *server;
+        test_setup_connected_peers(&client, &server);
+        get_path(client, 0)->address.local = get_path(client, 0)->address.remote = fake_address;
+        get_path(server, 0)->address.local = get_path(server, 0)->address.remote = fake_address;
+
+        ok(quicly_local_cid_get_size(&client->path_spaces[0]->local_cid_set) == QUICLY_MP_LOCAL_CID_LIMIT);
+        ok(quicly_local_cid_get_size(&server->path_spaces[0]->local_cid_set) == QUICLY_MP_LOCAL_CID_LIMIT);
+        ok(quicly_local_cid_get_size(&server->path_spaces[1]->local_cid_set) == 1);
+
+        /* client advertised QUICLY_LOCAL_ACTIVE_CONNECTION_ID_LIMIT in ClientHello, so it still accepts 4 CIDs on path 1 */
+        for (uint64_t seq = 1; seq < QUICLY_LOCAL_ACTIVE_CONNECTION_ID_LIMIT; ++seq) {
+            uint8_t srt[16];
+            memset(srt, (int)(0x30 + seq), sizeof(srt));
+            deliver_multipath_cid(server, client, 0, 1, seq, 0, srt);
+        }
+        ok(quicly_get_state(client) == QUICLY_STATE_CONNECTED);
+
+        open_multipath_test_path(client);
+        multipath_run(client, server, 20, -1, -1);
+        ok(quicly_is_path_available(client, 1) && quicly_is_path_available(server, 1));
+        ok(quicly_local_cid_get_size(&client->path_spaces[1]->local_cid_set) == QUICLY_MP_LOCAL_CID_LIMIT);
+        ok(quicly_local_cid_get_size(&server->path_spaces[1]->local_cid_set) == QUICLY_MP_LOCAL_CID_LIMIT);
+
+        /* quicly_foreach_path visits active primary paths and honors non-zero early exit */
+        struct st_test_foreach_path_ctx_t iter = {0};
+        ok(quicly_foreach_path(client, &iter, collect_foreach_path_cb) == 0);
+        ok(iter.count == 2 && iter.seen_ids[0] == 0 && iter.seen_ids[1] == 1);
+        iter = (struct st_test_foreach_path_ctx_t){.stop_after = 1};
+        ok(quicly_foreach_path(client, &iter, collect_foreach_path_cb) == 42 && iter.count == 1);
+
+        quicly_free(client);
+        quicly_free(server);
+        quicly_free_default_cid_encryptor(quic_ctx.cid_encryptor);
+        quic_ctx = saved_ctx;
+    }
+
+    /* long-lived path & CID churn past 255 tags and past path_id == 255 with unique wire CIDs and stale-gen rejection */
+    {
+        quic_ctx.transport_params.initial_max_path_id = 2;
+        quic_ctx.cid_encryptor = quicly_new_default_cid_encryptor(&ptls_openssl_aes128ecb, &ptls_openssl_aes128ecb,
+                                                                  &ptls_openssl_sha256, ptls_iovec_init(key, sizeof(key) - 1));
+        quicly_conn_t *client, *server;
+        test_setup_connected_peers(&client, &server);
+        get_path(client, 0)->address.local = get_path(client, 0)->address.remote = fake_address;
+        get_path(server, 0)->address.local = get_path(server, 0)->address.remote = fake_address;
+
+        uint8_t (*seen_cids)[20] = malloc(700 * sizeof(*seen_cids));
+        uint8_t *seen_lens = malloc(700 * sizeof(*seen_lens));
+        uint8_t (*seen_srts)[16] = malloc(700 * sizeof(*seen_srts));
+        assert(seen_cids != NULL && seen_lens != NULL && seen_srts != NULL);
+        size_t seen_count = 0;
+        int collision = 0;
+
+        for (size_t s = 0; s < QUICLY_MAX_PATH_SPACES; ++s) {
+            if (server->path_spaces[s] == NULL)
+                continue;
+            for (size_t i = 0; i < PTLS_ELEMENTSOF(server->path_spaces[s]->local_cid_set.cids); ++i) {
+                const quicly_local_cid_t *lc = &server->path_spaces[s]->local_cid_set.cids[i];
+                if (lc->state != QUICLY_LOCAL_CID_STATE_IDLE)
+                    record_unique_cid(seen_cids, seen_lens, seen_srts, &seen_count, 700, lc, &collision);
+            }
+        }
+
+        quicly_cid_t stale_wire_cid = {0};
+        uint8_t stale_tag = QUICLY_MAX_PATH_ID;
+        int captured_stale = 0;
+
+        for (uint32_t round = 1; round <= 270; ++round) {
+            struct sockaddr_in remote = loopback_addr((uint16_t)(12000 + (round % 1000)));
+            struct sockaddr_in local = loopback_addr((uint16_t)(22000 + (round % 1000)));
+            ok(quicly_open_path(client, (struct sockaddr *)&remote, (struct sockaddr *)&local) == 0);
+            multipath_run(client, server, 12, -1, -1);
+
+            quicly_path_space_t *sps = find_path_space_by_id(server, round);
+            assert(sps != NULL);
+            for (size_t i = 0; i < PTLS_ELEMENTSOF(sps->local_cid_set.cids); ++i) {
+                const quicly_local_cid_t *lc = &sps->local_cid_set.cids[i];
+                if (lc->state != QUICLY_LOCAL_CID_STATE_IDLE) {
+                    /* record newly issued CIDs (skipping ones already recorded while unopened) */
+                    int already = 0;
+                    for (size_t k = 0; k < seen_count; ++k) {
+                        if (seen_lens[k] == lc->cid.len && memcmp(seen_cids[k], lc->cid.cid, lc->cid.len) == 0) {
+                            already = 1;
+                            break;
+                        }
+                    }
+                    if (!already)
+                        record_unique_cid(seen_cids, seen_lens, seen_srts, &seen_count, 700, lc, &collision);
+                    if (!captured_stale && round == 1 && lc->sequence == 0) {
+                        stale_wire_cid = lc->cid;
+                        stale_tag = lc->cid_tag;
+                        captured_stale = 1;
+                    }
+                }
+            }
+
+            ok(quicly_abandon_path(client, round, 0) == 0);
+            multipath_run(client, server, 8, -1, -1);
+            quic_now += 5000;
+            multipath_run(client, server, 6, -1, -1);
+        }
+
+        ok(!collision && seen_count > 500);
+        ok(server->super.local.max_path_id > QUICLY_MAX_PATH_ID && client->super.local.max_path_id > QUICLY_MAX_PATH_ID);
+        ok(server->abandoned_paths.num_ranges == 1 && server->abandoned_paths.ranges[0].start == 1 &&
+           server->abandoned_paths.ranges[0].end == 271);
+
+        /* verify recycled slot now has cid_gen > 0 and rejects a packet decrypted from round 1's stale CID */
+        ok(captured_stale && stale_tag < server->local_cid_path_map_capacity && server->local_cid_path_map[stale_tag].cid_gen > 0);
+        quicly_decoded_packet_t stale_pkt = {0};
+        ok(quic_ctx.cid_encryptor->decrypt_cid(quic_ctx.cid_encryptor, &stale_pkt.cid.dest.plaintext, stale_wire_cid.cid,
+                                               stale_wire_cid.len) == stale_wire_cid.len);
+        ok(stale_pkt.cid.dest.plaintext.path_id == stale_tag && stale_pkt.cid.dest.plaintext.cid_gen == 0);
+        uint32_t resolved = UINT32_MAX;
+        ok(!resolve_local_cid_path_id(server, &stale_pkt, &resolved));
+
+        /* verify 32-bit boundary path_id == QUICLY_MAX_MP_PATH_ID (UINT32_MAX) */
+        server->super.local.max_path_id = QUICLY_MAX_MP_PATH_ID;
+        server->super.remote.max_path_id = QUICLY_MAX_MP_PATH_ID;
+        size_t free_slot = find_free_path_space_slot(server);
+        assert(free_slot != SIZE_MAX);
+        lock_now(server, 0);
+        ok(alloc_path_space(server, free_slot, QUICLY_MAX_MP_PATH_ID) == 0);
+        quicly_decoded_packet_t max_pkt = {0};
+        const quicly_local_cid_t *max_lc = &server->path_spaces[free_slot]->local_cid_set.cids[0];
+        max_pkt.cid.dest.plaintext.path_id = max_lc->cid_tag;
+        max_pkt.cid.dest.plaintext.cid_gen = max_lc->cid_gen;
+        ok(resolve_local_cid_path_id(server, &max_pkt, &resolved) && resolved == QUICLY_MAX_MP_PATH_ID);
+        ok(mark_path_id_abandoned(server, QUICLY_MAX_MP_PATH_ID) == 0 && path_id_is_abandoned(server, QUICLY_MAX_MP_PATH_ID));
+        unlock_now(server);
+
+        free(seen_cids);
+        free(seen_lens);
+        free(seen_srts);
+        quicly_free(client);
+        quicly_free(server);
+        quicly_free_default_cid_encryptor(quic_ctx.cid_encryptor);
+        quic_ctx = saved_ctx;
+        quic_now = saved_now;
+    }
 }
 
 int main(int argc, char **argv)
@@ -6549,6 +6732,7 @@ int main(int argc, char **argv)
     subtest("multipath-lifecycle", test_multipath_lifecycle);
     subtest("multipath-scheduling", test_multipath_scheduling);
     subtest("multipath-custom-recovery", test_multipath_custom_recovery);
+    subtest("multipath-scaling-and-churn", test_multipath_scaling_and_churn);
 
     subtest("stats-foreach", test_stats_foreach);
 

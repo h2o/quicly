@@ -19,16 +19,129 @@
  * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
  * IN THE SOFTWARE.
  */
+#include <stdlib.h>
 #include "quicly/local_cid.h"
+
+enum {
+    QUICLY_CID_RECYCLE_UNKNOWN = 0,
+    QUICLY_CID_RECYCLE_UNSUPPORTED = 1,
+    QUICLY_CID_RECYCLE_SUPPORTED = 2,
+};
 
 static int has_pending(quicly_local_cid_set_t *set)
 {
     return set->cids[0].state == QUICLY_LOCAL_CID_STATE_PENDING;
 }
 
-static uint8_t *get_next_cid_tag(quicly_local_cid_set_t *set)
+static int is_tag_in_use(const quicly_local_cid_alloc_t *alloc, uint8_t tag)
 {
-    return set->_next_cid_tag != NULL ? set->_next_cid_tag : &set->_local_next_cid_tag;
+    return (alloc->in_use[tag / 64] & ((uint64_t)1 << (tag % 64))) != 0;
+}
+
+static void mark_tag_in_use(quicly_local_cid_alloc_t *alloc, uint8_t tag)
+{
+    alloc->in_use[tag / 64] |= (uint64_t)1 << (tag % 64);
+}
+
+static void release_cid_tag(quicly_local_cid_set_t *set, uint8_t tag)
+{
+    if (tag < QUICLY_MAX_PATH_ID && set->_tag_alloc != NULL)
+        set->_tag_alloc->in_use[tag / 64] &= ~((uint64_t)1 << (tag % 64));
+}
+
+/* verify that the encryptor preserves cid_gen in wire CIDs before recycling any tag */
+static int ensure_recycle_ready(quicly_local_cid_set_t *set, quicly_local_cid_alloc_t *alloc)
+{
+    if (alloc->recycle_mode == QUICLY_CID_RECYCLE_UNSUPPORTED)
+        return 0;
+    if (alloc->recycle_mode == QUICLY_CID_RECYCLE_UNKNOWN) {
+        if (set->_encryptor == NULL || set->_encryptor->decrypt_cid == NULL) {
+            alloc->recycle_mode = QUICLY_CID_RECYCLE_UNSUPPORTED;
+            return 0;
+        }
+        quicly_cid_plaintext_t probe_pt = set->plaintext;
+        quicly_cid_plaintext_t check_pt = {0};
+        quicly_cid_t tmp_cid = {0};
+        uint8_t tmp_srt[QUICLY_STATELESS_RESET_TOKEN_LEN];
+        probe_pt.path_id = 0;
+        probe_pt.cid_gen = 1;
+        set->_encryptor->encrypt_cid(set->_encryptor, &tmp_cid, tmp_srt, &probe_pt);
+        if (tmp_cid.len == 0 ||
+            set->_encryptor->decrypt_cid(set->_encryptor, &check_pt, tmp_cid.cid, tmp_cid.len) != tmp_cid.len ||
+            check_pt.path_id != 0 || check_pt.cid_gen != 1) {
+            alloc->recycle_mode = QUICLY_CID_RECYCLE_UNSUPPORTED;
+            return 0;
+        }
+        alloc->recycle_mode = QUICLY_CID_RECYCLE_SUPPORTED;
+    }
+    if (alloc->next_gen == NULL) {
+        if ((alloc->next_gen = malloc(QUICLY_MAX_PATH_ID * sizeof(*alloc->next_gen))) == NULL)
+            return 0;
+        for (size_t i = 0; i < QUICLY_MAX_PATH_ID; ++i)
+            alloc->next_gen[i] = 1;
+    }
+    return 1;
+}
+
+static int alloc_cid_tag(quicly_local_cid_set_t *set, uint8_t *tag, uint32_t *gen)
+{
+    quicly_local_cid_alloc_t *alloc = set->_tag_alloc;
+    if (alloc == NULL) {
+        if (set->_local_next_cid_tag >= QUICLY_MAX_PATH_ID)
+            return 0;
+        *tag = set->_local_next_cid_tag++;
+        *gen = 0;
+        return 1;
+    }
+    if (alloc->next_gen == NULL) {
+        while (alloc->next_tag < QUICLY_MAX_PATH_ID) {
+            uint8_t cand = alloc->next_tag++;
+            if (!is_tag_in_use(alloc, cand)) {
+                mark_tag_in_use(alloc, cand);
+                *tag = cand;
+                *gen = 0;
+                return 1;
+            }
+        }
+    }
+    if (!ensure_recycle_ready(set, alloc))
+        return 0;
+    size_t start = alloc->next_tag % QUICLY_MAX_PATH_ID;
+    for (size_t step = 0; step < QUICLY_MAX_PATH_ID; ++step) {
+        uint8_t cand = (uint8_t)((start + step) % QUICLY_MAX_PATH_ID);
+        if (!is_tag_in_use(alloc, cand) && alloc->next_gen[cand] < UINT32_MAX) {
+            mark_tag_in_use(alloc, cand);
+            *tag = cand;
+            *gen = alloc->next_gen[cand]++;
+            alloc->next_tag = (uint8_t)((cand + 1) % QUICLY_MAX_PATH_ID);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int can_alloc_cid_tags(quicly_local_cid_set_t *set, size_t count)
+{
+    quicly_local_cid_alloc_t *alloc = set->_tag_alloc;
+    if (alloc == NULL)
+        return (size_t)set->_local_next_cid_tag + count <= QUICLY_MAX_PATH_ID;
+    if (alloc->next_gen == NULL) {
+        size_t avail = 0;
+        for (size_t cand = alloc->next_tag; cand < QUICLY_MAX_PATH_ID && avail < count; ++cand) {
+            if (!is_tag_in_use(alloc, (uint8_t)cand))
+                ++avail;
+        }
+        if (avail >= count)
+            return 1;
+    }
+    if (!ensure_recycle_ready(set, alloc))
+        return 0;
+    size_t avail = 0;
+    for (size_t cand = 0; cand < QUICLY_MAX_PATH_ID && avail < count; ++cand) {
+        if (!is_tag_in_use(alloc, (uint8_t)cand) && alloc->next_gen[cand] < UINT32_MAX)
+            ++avail;
+    }
+    return avail >= count;
 }
 
 /**
@@ -36,14 +149,16 @@ static uint8_t *get_next_cid_tag(quicly_local_cid_set_t *set)
  */
 static int generate_cid(quicly_local_cid_set_t *set, size_t idx)
 {
-    uint8_t *next_cid_tag = get_next_cid_tag(set);
-    if (set->_encryptor == NULL || *next_cid_tag >= QUICLY_MAX_PATH_ID)
+    uint8_t tag;
+    uint32_t gen;
+    if (set->_encryptor == NULL || !alloc_cid_tag(set, &tag, &gen))
         return 0;
 
-    uint8_t tag = (*next_cid_tag)++;
     set->plaintext.path_id = tag;
+    set->plaintext.cid_gen = gen;
     set->_encryptor->encrypt_cid(set->_encryptor, &set->cids[idx].cid, set->cids[idx].stateless_reset_token, &set->plaintext);
     set->cids[idx].cid_tag = tag;
+    set->cids[idx].cid_gen = gen;
     set->cids[idx].sequence = set->_next_sequence++;
 
     return 1;
@@ -83,12 +198,12 @@ static void do_mark_delivered(quicly_local_cid_set_t *set, size_t idx)
 }
 
 void quicly_local_cid_init_set_shared(quicly_local_cid_set_t *set, quicly_cid_encryptor_t *encryptor,
-                                      const quicly_cid_plaintext_t *new_cid, uint8_t *next_cid_tag, int allow_empty)
+                                      const quicly_cid_plaintext_t *new_cid, quicly_local_cid_alloc_t *tag_alloc, int allow_empty)
 {
     *set = (quicly_local_cid_set_t){
         ._encryptor = encryptor,
         ._size = 1,
-        ._next_cid_tag = next_cid_tag,
+        ._tag_alloc = tag_alloc,
         ._allow_empty = allow_empty != 0,
     };
 
@@ -96,6 +211,7 @@ void quicly_local_cid_init_set_shared(quicly_local_cid_set_t *set, quicly_cid_en
     if (new_cid != NULL) {
         assert(new_cid->path_id == 0);
         set->plaintext = *new_cid;
+        set->plaintext.cid_gen = 0;
     }
 
     /* initialize cids[0] */
@@ -126,6 +242,19 @@ void quicly_local_cid_init_set(quicly_local_cid_set_t *set, quicly_cid_encryptor
                                const quicly_cid_plaintext_t *new_cid)
 {
     quicly_local_cid_init_set_shared(set, encryptor, new_cid, NULL, 0);
+}
+
+void quicly_local_cid_clear(quicly_local_cid_set_t *set)
+{
+    for (size_t i = 0; i < PTLS_ELEMENTSOF(set->cids); ++i) {
+        if (set->cids[i].state != QUICLY_LOCAL_CID_STATE_IDLE) {
+            release_cid_tag(set, set->cids[i].cid_tag);
+            set->cids[i].state = QUICLY_LOCAL_CID_STATE_IDLE;
+            set->cids[i].cid_gen = 0;
+            set->cids[i].sequence = UINT64_MAX;
+            set->cids[i].cid_tag = QUICLY_MAX_PATH_ID;
+        }
+    }
 }
 
 int quicly_local_cid_set_size(quicly_local_cid_set_t *set, size_t size)
@@ -234,7 +363,9 @@ quicly_error_t quicly_local_cid_retire(quicly_local_cid_set_t *set, uint64_t seq
         return QUICLY_TRANSPORT_ERROR_PROTOCOL_VIOLATION;
 
     /* retire given CID */
+    release_cid_tag(set, set->cids[retired_at].cid_tag);
     set->cids[retired_at].state = QUICLY_LOCAL_CID_STATE_IDLE;
+    set->cids[retired_at].cid_gen = 0;
     set->cids[retired_at].sequence = UINT64_MAX;
     set->cids[retired_at].cid_tag = QUICLY_MAX_PATH_ID;
 
@@ -292,7 +423,7 @@ int quicly_local_cid_rotate(quicly_local_cid_set_t *set, int *exhausted)
         return 0;
 
     /* All paths use the same tag space. Ensure that every replacement can be issued before retiring any CID. */
-    if (*get_next_cid_tag(set) + num_cids > QUICLY_MAX_PATH_ID) {
+    if (!can_alloc_cid_tags(set, num_cids)) {
         *exhausted = 1;
         return 0;
     }

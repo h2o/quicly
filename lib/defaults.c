@@ -158,7 +158,9 @@ static void default_encrypt_cid(quicly_cid_encryptor_t *_self, quicly_cid_t *enc
     case 8:
         break;
     case 16:
-        p = quicly_encode64(p, plaintext->node_id);
+        assert(plaintext->node_id <= UINT32_MAX);
+        p = quicly_encode32(p, (uint32_t)plaintext->node_id);
+        p = quicly_encode32(p, plaintext->cid_gen);
         break;
     default:
         assert(!"unexpected block size");
@@ -199,9 +201,11 @@ static size_t default_decrypt_cid(quicly_cid_encryptor_t *_self, quicly_cid_plai
     /* decode */
     p = ptbuf;
     if (len == 16) {
-        plaintext->node_id = quicly_decode64(&p);
+        plaintext->node_id = quicly_decode32(&p);
+        plaintext->cid_gen = quicly_decode32(&p);
     } else {
         plaintext->node_id = 0;
+        plaintext->cid_gen = 0;
     }
     plaintext->master_id = quicly_decode32(&p);
     plaintext->thread_id = quicly_decode24(&p);

@@ -52,7 +52,7 @@ typedef struct st_quicly_cid_plaintext_t {
      */
     uint32_t master_id;
     /**
-     * path ID of the connection; we issue up to 255 CIDs per connection (see QUICLY_MAX_PATH_ID)
+     * intra-connection CID slot tag (0..QUICLY_MAX_PATH_ID-1)
      */
     uint32_t path_id : 8;
     /**
@@ -63,6 +63,10 @@ typedef struct st_quicly_cid_plaintext_t {
      * for inter-node routing; available only when using a 16-byte cipher to encrypt CIDs, otherwise set to zero.
      */
     uint64_t node_id;
+    /**
+     * per-slot generation incremented when a retired CID slot is recycled; encoded by 16-byte CID ciphers
+     */
+    uint32_t cid_gen;
 } quicly_cid_plaintext_t;
 
 /**
