@@ -6327,22 +6327,75 @@ static int64_t collect_foreach_path_cb(void *_ctx, const quicly_path_stats_t *st
     return ctx->stop_after != 0 && ctx->count >= ctx->stop_after ? 42 : 0;
 }
 
-static void record_unique_cid(uint8_t (*cids)[20], uint8_t *cid_lens, uint8_t (*srts)[16], size_t *count, size_t cap,
-                              const quicly_local_cid_t *lc, int *collision)
+struct st_test_issued_cid_t {
+    uint32_t path_id;
+    uint64_t sequence;
+    quicly_cid_t cid;
+    uint8_t srt[QUICLY_STATELESS_RESET_TOKEN_LEN];
+};
+
+static void record_unique_issuance(struct st_test_issued_cid_t *seen, size_t *count, size_t cap, uint32_t path_id,
+                                   const quicly_local_cid_t *lc, int *collision)
 {
     for (size_t i = 0; i < *count; ++i) {
-        if ((cid_lens[i] == lc->cid.len && memcmp(cids[i], lc->cid.cid, lc->cid.len) == 0) ||
-            memcmp(srts[i], lc->stateless_reset_token, 16) == 0) {
+        if (seen[i].path_id == path_id && seen[i].sequence == lc->sequence) {
+            if (seen[i].cid.len != lc->cid.len || memcmp(seen[i].cid.cid, lc->cid.cid, lc->cid.len) != 0 ||
+                memcmp(seen[i].srt, lc->stateless_reset_token, QUICLY_STATELESS_RESET_TOKEN_LEN) != 0)
+                *collision = 1;
+            return;
+        }
+        if ((seen[i].cid.len == lc->cid.len && memcmp(seen[i].cid.cid, lc->cid.cid, lc->cid.len) == 0) ||
+            memcmp(seen[i].srt, lc->stateless_reset_token, QUICLY_STATELESS_RESET_TOKEN_LEN) == 0) {
             *collision = 1;
             return;
         }
     }
     assert(*count < cap);
-    memcpy(cids[*count], lc->cid.cid, lc->cid.len);
-    cid_lens[*count] = lc->cid.len;
-    memcpy(srts[*count], lc->stateless_reset_token, 16);
+    seen[*count] = (struct st_test_issued_cid_t){
+        .path_id = path_id,
+        .sequence = lc->sequence,
+        .cid = lc->cid,
+    };
+    memcpy(seen[*count].srt, lc->stateless_reset_token, QUICLY_STATELESS_RESET_TOKEN_LEN);
     ++(*count);
 }
+
+static void legacy_custom_encrypt_cid(quicly_cid_encryptor_t *self, quicly_cid_t *encrypted, void *stateless_reset_token,
+                                      const quicly_cid_plaintext_t *plaintext)
+{
+    (void)self;
+    memset(encrypted->cid, 0, 8);
+    quicly_encode32(encrypted->cid, plaintext->master_id);
+    quicly_encode32(encrypted->cid + 4, (plaintext->thread_id << 8) | plaintext->path_id);
+    encrypted->len = 8;
+    if (stateless_reset_token != NULL)
+        memset(stateless_reset_token, plaintext->path_id, QUICLY_STATELESS_RESET_TOKEN_LEN);
+}
+
+/* legacy custom decrypt_cid intentionally leaves plaintext->cid_gen untouched */
+static size_t legacy_custom_decrypt_cid(quicly_cid_encryptor_t *self, quicly_cid_plaintext_t *plaintext, const void *encrypted,
+                                        size_t len)
+{
+    (void)self;
+    const uint8_t *p = encrypted;
+    if (len != 0 && len != 8)
+        return SIZE_MAX;
+    plaintext->node_id = 0;
+    plaintext->master_id = quicly_decode32(&p);
+    plaintext->thread_id = quicly_decode24(&p);
+    plaintext->path_id = *p++;
+    return 8;
+}
+
+static int legacy_custom_generate_srt(quicly_cid_encryptor_t *self, void *token, const void *cid)
+{
+    (void)self;
+    memset(token, ((const uint8_t *)cid)[7], QUICLY_STATELESS_RESET_TOKEN_LEN);
+    return 1;
+}
+
+static quicly_cid_encryptor_t legacy_custom_encryptor = {legacy_custom_encrypt_cid, legacy_custom_decrypt_cid,
+                                                         legacy_custom_generate_srt};
 
 static void test_multipath_scaling_and_churn(void)
 {
@@ -6350,11 +6403,77 @@ static void test_multipath_scaling_and_churn(void)
     quicly_context_t saved_ctx = quic_ctx;
     static const char key[] = "0123456789abcdef";
 
+    /* 16-byte default encryptor preserves full 64-bit node_id; 19-byte QUICLB preserves 64-bit node_id + 24-bit cid_gen */
+    {
+        quicly_cid_encryptor_t *def16 = quicly_new_default_cid_encryptor(
+            &ptls_openssl_aes128ecb, &ptls_openssl_aes128ecb, &ptls_openssl_sha256, ptls_iovec_init(key, sizeof(key) - 1));
+        ok(def16 != NULL && def16->cid_gen_bits == 0);
+        quicly_cid_plaintext_t in_pt = {
+            .node_id = 0xfedcba9876543210ULL, .master_id = 0x13579bdfU, .thread_id = 0x2468acU, .path_id = 42, .cid_gen = 99};
+        quicly_cid_plaintext_t out_pt = {0};
+        quicly_cid_t wire = {0};
+        uint8_t srt_a[16], srt_b[16];
+        def16->encrypt_cid(def16, &wire, srt_a, &in_pt);
+        ok(wire.len == 16 && def16->decrypt_cid(def16, &out_pt, wire.cid, wire.len) == 16);
+        ok(out_pt.node_id == 0xfedcba9876543210ULL && out_pt.master_id == 0x13579bdfU && out_pt.thread_id == 0x2468acU &&
+           out_pt.path_id == 42 && out_pt.cid_gen == 0);
+        quicly_free_default_cid_encryptor(def16);
+
+        quicly_cid_encryptor_t *mp19 = quicly_new_cid_encryptor(
+            &ptls_openssl_quiclb, &ptls_openssl_aes128ecb, &ptls_openssl_sha256, ptls_iovec_init(key, sizeof(key) - 1), 19);
+        ok(mp19 != NULL && mp19->cid_gen_bits == 24);
+        in_pt.cid_gen = 0xabcdefU;
+        mp19->encrypt_cid(mp19, &wire, srt_a, &in_pt);
+        ok(wire.len == 19 && mp19->decrypt_cid(mp19, &out_pt, wire.cid, 0) == 19);
+        ok(out_pt.node_id == 0xfedcba9876543210ULL && out_pt.master_id == 0x13579bdfU && out_pt.thread_id == 0x2468acU &&
+           out_pt.path_id == 42 && out_pt.cid_gen == 0xabcdefU);
+        in_pt.cid_gen = 0xabcdeeU;
+        quicly_cid_t wire_b = {0};
+        mp19->encrypt_cid(mp19, &wire_b, srt_b, &in_pt);
+        ok(memcmp(wire.cid, wire_b.cid, 19) != 0 && memcmp(srt_a, srt_b, 16) != 0);
+        quicly_free_default_cid_encryptor(mp19);
+    }
+
+    /* custom CID decoder that omits cid_gen still decodes with cid_gen == 0 from uninitialized packet storage */
+    {
+        quic_ctx.transport_params.initial_max_path_id = 1;
+        quic_ctx.cid_encryptor = &legacy_custom_encryptor;
+        quicly_conn_t *client, *server;
+        test_setup_connected_peers(&client, &server);
+        get_path(client, 0)->address.local = get_path(client, 0)->address.remote = fake_address;
+        get_path(server, 0)->address.local = get_path(server, 0)->address.remote = fake_address;
+        open_multipath_test_path(client);
+        multipath_run(client, server, 15, -1, -1);
+
+        quicly_send_context_t s;
+        struct iovec raw;
+        uint8_t pktbuf[1500];
+        test_setup_send_context(client, &s, &raw, pktbuf, sizeof(pktbuf));
+        s.path_index = 1;
+        s.dcid = get_dcid(client, 1);
+        ok(do_allocate_frame(client, &s, 1, ALLOCATE_FRAME_TYPE_ACK_ELICITING) == 0);
+        *s.dst++ = QUICLY_FRAME_TYPE_PING;
+        ok(commit_send_packet(client, &s, 0) == 0);
+        unlock_now(client);
+
+        quicly_decoded_packet_t dirty_pkt;
+        memset(&dirty_pkt, 0x55, sizeof(dirty_pkt));
+        size_t off = 0;
+        ok(quicly_decode_packet(&quic_ctx, &dirty_pkt, raw.iov_base, raw.iov_len, &off) != SIZE_MAX);
+        ok(dirty_pkt.cid.dest.plaintext.cid_gen == 0);
+        uint32_t resolved_pid = UINT32_MAX;
+        ok(resolve_local_cid_path_id(server, &dirty_pkt, &resolved_pid) && resolved_pid == 1);
+
+        quicly_free(client);
+        quicly_free(server);
+        quic_ctx = saved_ctx;
+    }
+
     /* decoupled limits: multipath targets 2 issued CIDs on open paths and 1 on unopened, while accepting 4 remote CIDs */
     {
         quic_ctx.transport_params.initial_max_path_id = 3;
-        quic_ctx.cid_encryptor = quicly_new_default_cid_encryptor(&ptls_openssl_aes128ecb, &ptls_openssl_aes128ecb,
-                                                                  &ptls_openssl_sha256, ptls_iovec_init(key, sizeof(key) - 1));
+        quic_ctx.cid_encryptor = quicly_new_cid_encryptor(&ptls_openssl_quiclb, &ptls_openssl_aes128ecb, &ptls_openssl_sha256,
+                                                          ptls_iovec_init(key, sizeof(key) - 1), 12);
         quicly_conn_t *client, *server;
         test_setup_connected_peers(&client, &server);
         get_path(client, 0)->address.local = get_path(client, 0)->address.remote = fake_address;
@@ -6393,28 +6512,29 @@ static void test_multipath_scaling_and_churn(void)
 
     /* long-lived path & CID churn past 255 tags and past path_id == 255 with unique wire CIDs and stale-gen rejection */
     {
+        const uint32_t num_rounds = 270;
         quic_ctx.transport_params.initial_max_path_id = 2;
-        quic_ctx.cid_encryptor = quicly_new_default_cid_encryptor(&ptls_openssl_aes128ecb, &ptls_openssl_aes128ecb,
-                                                                  &ptls_openssl_sha256, ptls_iovec_init(key, sizeof(key) - 1));
+        quic_ctx.cid_encryptor = quicly_new_cid_encryptor(&ptls_openssl_quiclb, &ptls_openssl_aes128ecb, &ptls_openssl_sha256,
+                                                          ptls_iovec_init(key, sizeof(key) - 1), 12);
         quicly_conn_t *client, *server;
         test_setup_connected_peers(&client, &server);
         get_path(client, 0)->address.local = get_path(client, 0)->address.remote = fake_address;
         get_path(server, 0)->address.local = get_path(server, 0)->address.remote = fake_address;
 
-        uint8_t (*seen_cids)[20] = malloc(700 * sizeof(*seen_cids));
-        uint8_t *seen_lens = malloc(700 * sizeof(*seen_lens));
-        uint8_t (*seen_srts)[16] = malloc(700 * sizeof(*seen_srts));
-        assert(seen_cids != NULL && seen_lens != NULL && seen_srts != NULL);
+        size_t per_ps_slots = PTLS_ELEMENTSOF(server->path_spaces[0]->local_cid_set.cids);
+        size_t seen_cap = ((size_t)QUICLY_MAX_PATH_SPACES + num_rounds) * per_ps_slots;
+        struct st_test_issued_cid_t *seen = malloc(seen_cap * sizeof(*seen));
+        assert(seen != NULL);
         size_t seen_count = 0;
         int collision = 0;
 
         for (size_t s = 0; s < QUICLY_MAX_PATH_SPACES; ++s) {
             if (server->path_spaces[s] == NULL)
                 continue;
-            for (size_t i = 0; i < PTLS_ELEMENTSOF(server->path_spaces[s]->local_cid_set.cids); ++i) {
+            for (size_t i = 0; i < per_ps_slots; ++i) {
                 const quicly_local_cid_t *lc = &server->path_spaces[s]->local_cid_set.cids[i];
                 if (lc->state != QUICLY_LOCAL_CID_STATE_IDLE)
-                    record_unique_cid(seen_cids, seen_lens, seen_srts, &seen_count, 700, lc, &collision);
+                    record_unique_issuance(seen, &seen_count, seen_cap, server->path_spaces[s]->path_id, lc, &collision);
             }
         }
 
@@ -6422,7 +6542,7 @@ static void test_multipath_scaling_and_churn(void)
         uint8_t stale_tag = QUICLY_MAX_PATH_ID;
         int captured_stale = 0;
 
-        for (uint32_t round = 1; round <= 270; ++round) {
+        for (uint32_t round = 1; round <= num_rounds; ++round) {
             struct sockaddr_in remote = loopback_addr((uint16_t)(12000 + (round % 1000)));
             struct sockaddr_in local = loopback_addr((uint16_t)(22000 + (round % 1000)));
             ok(quicly_open_path(client, (struct sockaddr *)&remote, (struct sockaddr *)&local) == 0);
@@ -6430,19 +6550,10 @@ static void test_multipath_scaling_and_churn(void)
 
             quicly_path_space_t *sps = find_path_space_by_id(server, round);
             assert(sps != NULL);
-            for (size_t i = 0; i < PTLS_ELEMENTSOF(sps->local_cid_set.cids); ++i) {
+            for (size_t i = 0; i < per_ps_slots; ++i) {
                 const quicly_local_cid_t *lc = &sps->local_cid_set.cids[i];
                 if (lc->state != QUICLY_LOCAL_CID_STATE_IDLE) {
-                    /* record newly issued CIDs (skipping ones already recorded while unopened) */
-                    int already = 0;
-                    for (size_t k = 0; k < seen_count; ++k) {
-                        if (seen_lens[k] == lc->cid.len && memcmp(seen_cids[k], lc->cid.cid, lc->cid.len) == 0) {
-                            already = 1;
-                            break;
-                        }
-                    }
-                    if (!already)
-                        record_unique_cid(seen_cids, seen_lens, seen_srts, &seen_count, 700, lc, &collision);
+                    record_unique_issuance(seen, &seen_count, seen_cap, sps->path_id, lc, &collision);
                     if (!captured_stale && round == 1 && lc->sequence == 0) {
                         stale_wire_cid = lc->cid;
                         stale_tag = lc->cid_tag;
@@ -6460,7 +6571,7 @@ static void test_multipath_scaling_and_churn(void)
         ok(!collision && seen_count > 500);
         ok(server->super.local.max_path_id > QUICLY_MAX_PATH_ID && client->super.local.max_path_id > QUICLY_MAX_PATH_ID);
         ok(server->abandoned_paths.num_ranges == 1 && server->abandoned_paths.ranges[0].start == 1 &&
-           server->abandoned_paths.ranges[0].end == 271);
+           server->abandoned_paths.ranges[0].end == num_rounds + 1);
 
         /* verify recycled slot now has cid_gen > 0 and rejects a packet decrypted from round 1's stale CID */
         ok(captured_stale && stale_tag < server->local_cid_path_map_capacity && server->local_cid_path_map[stale_tag].cid_gen > 0);
@@ -6486,9 +6597,7 @@ static void test_multipath_scaling_and_churn(void)
         ok(mark_path_id_abandoned(server, QUICLY_MAX_MP_PATH_ID) == 0 && path_id_is_abandoned(server, QUICLY_MAX_MP_PATH_ID));
         unlock_now(server);
 
-        free(seen_cids);
-        free(seen_lens);
-        free(seen_srts);
+        free(seen);
         quicly_free(client);
         quicly_free(server);
         quicly_free_default_cid_encryptor(quic_ctx.cid_encryptor);

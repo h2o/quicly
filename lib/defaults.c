@@ -125,7 +125,8 @@ const quicly_context_t quicly_performant_context = {
  */
 struct st_quicly_default_encrypt_cid_t {
     quicly_cid_encryptor_t super;
-    ptls_cipher_context_t *cid_encrypt_ctx, *cid_decrypt_ctx, *reset_token_ctx;
+    ptls_cipher_context_t *cid_encrypt_ctx, *cid_decrypt_ctx, *reset_token_ctx, *reset_token_tail_ctx;
+    uint8_t cid_len;
 };
 
 static void generate_reset_token(struct st_quicly_default_encrypt_cid_t *self, void *token, const void *cid)
@@ -134,11 +135,26 @@ static void generate_reset_token(struct st_quicly_default_encrypt_cid_t *self, v
 
     assert(self->reset_token_ctx->algo->block_size == QUICLY_STATELESS_RESET_TOKEN_LEN);
 
-    /* expand the input to full size, if CID is shorter than the size of the reset token */
-    if (self->cid_encrypt_ctx->algo->block_size != QUICLY_STATELESS_RESET_TOKEN_LEN) {
-        assert(self->cid_encrypt_ctx->algo->block_size < QUICLY_STATELESS_RESET_TOKEN_LEN);
+    if (self->cid_len > QUICLY_STATELESS_RESET_TOKEN_LEN) {
+        /* 2-block encrypted CBC-MAC over the full CID */
+        uint8_t mac[QUICLY_STATELESS_RESET_TOKEN_LEN];
+        size_t tail_len = self->cid_len - QUICLY_STATELESS_RESET_TOKEN_LEN;
+        assert(tail_len < QUICLY_STATELESS_RESET_TOKEN_LEN && self->reset_token_tail_ctx != NULL);
+        ptls_cipher_encrypt(self->reset_token_ctx, mac, cid, QUICLY_STATELESS_RESET_TOKEN_LEN);
         memset(expandbuf, 0, sizeof(expandbuf));
-        memcpy(expandbuf, cid, self->cid_encrypt_ctx->algo->block_size);
+        memcpy(expandbuf, (const uint8_t *)cid + QUICLY_STATELESS_RESET_TOKEN_LEN, tail_len);
+        expandbuf[tail_len] = 0x80;
+        for (size_t i = 0; i < QUICLY_STATELESS_RESET_TOKEN_LEN; ++i)
+            expandbuf[i] ^= mac[i];
+        ptls_cipher_encrypt(self->reset_token_tail_ctx, token, expandbuf, QUICLY_STATELESS_RESET_TOKEN_LEN);
+        return;
+    }
+
+    /* expand the input to full size, if CID is shorter than the size of the reset token */
+    if (self->cid_len != QUICLY_STATELESS_RESET_TOKEN_LEN) {
+        assert(self->cid_len < QUICLY_STATELESS_RESET_TOKEN_LEN);
+        memset(expandbuf, 0, sizeof(expandbuf));
+        memcpy(expandbuf, cid, self->cid_len);
         cid = expandbuf;
     }
 
@@ -150,29 +166,26 @@ static void default_encrypt_cid(quicly_cid_encryptor_t *_self, quicly_cid_t *enc
                                 const quicly_cid_plaintext_t *plaintext)
 {
     struct st_quicly_default_encrypt_cid_t *self = (void *)_self;
-    uint8_t buf[16], *p;
+    uint8_t buf[QUICLY_MAX_CID_LEN_V1], *p;
 
     /* encode */
     p = buf;
-    switch (self->cid_encrypt_ctx->algo->block_size) {
-    case 8:
-        break;
-    case 16:
-        assert(plaintext->node_id <= UINT32_MAX);
-        p = quicly_encode32(p, (uint32_t)plaintext->node_id);
-        p = quicly_encode32(p, plaintext->cid_gen);
-        break;
-    default:
-        assert(!"unexpected block size");
-        break;
-    }
+    if (self->cid_len == 16 || self->cid_len == 19)
+        p = quicly_encode64(p, plaintext->node_id);
     p = quicly_encode32(p, plaintext->master_id);
     p = quicly_encode32(p, (plaintext->thread_id << 8) | plaintext->path_id);
-    assert(p - buf == self->cid_encrypt_ctx->algo->block_size);
+    if (self->cid_len == 12) {
+        p = quicly_encode32(p, plaintext->cid_gen);
+    } else if (self->cid_len == 19) {
+        *p++ = (uint8_t)(plaintext->cid_gen >> 16);
+        *p++ = (uint8_t)(plaintext->cid_gen >> 8);
+        *p++ = (uint8_t)plaintext->cid_gen;
+    }
+    assert((size_t)(p - buf) == self->cid_len);
 
     /* generate CID */
-    ptls_cipher_encrypt(self->cid_encrypt_ctx, encrypted->cid, buf, self->cid_encrypt_ctx->algo->block_size);
-    encrypted->len = self->cid_encrypt_ctx->algo->block_size;
+    ptls_cipher_encrypt(self->cid_encrypt_ctx, encrypted->cid, buf, self->cid_len);
+    encrypted->len = self->cid_len;
 
     /* generate stateless reset token if requested */
     if (reset_token != NULL)
@@ -183,16 +196,16 @@ static size_t default_decrypt_cid(quicly_cid_encryptor_t *_self, quicly_cid_plai
                                   size_t len)
 {
     struct st_quicly_default_encrypt_cid_t *self = (void *)_self;
-    uint8_t ptbuf[16];
+    uint8_t ptbuf[QUICLY_MAX_CID_LEN_V1];
     const uint8_t *p;
 
     if (len != 0) {
         /* long header packet; decrypt only if given Connection ID matches the expected size */
-        if (len != self->cid_decrypt_ctx->algo->block_size)
+        if (len != self->cid_len)
             return SIZE_MAX;
     } else {
         /* short header packet; we are the one to name the size */
-        len = self->cid_decrypt_ctx->algo->block_size;
+        len = self->cid_len;
     }
 
     /* decrypt */
@@ -200,17 +213,22 @@ static size_t default_decrypt_cid(quicly_cid_encryptor_t *_self, quicly_cid_plai
 
     /* decode */
     p = ptbuf;
-    if (len == 16) {
-        plaintext->node_id = quicly_decode32(&p);
-        plaintext->cid_gen = quicly_decode32(&p);
+    if (len == 16 || len == 19) {
+        plaintext->node_id = quicly_decode64(&p);
     } else {
         plaintext->node_id = 0;
-        plaintext->cid_gen = 0;
     }
     plaintext->master_id = quicly_decode32(&p);
     plaintext->thread_id = quicly_decode24(&p);
     plaintext->path_id = *p++;
-    assert(p - ptbuf == len);
+    if (len == 12) {
+        plaintext->cid_gen = quicly_decode32(&p);
+    } else if (len == 19) {
+        plaintext->cid_gen = quicly_decode24(&p);
+    } else {
+        plaintext->cid_gen = 0;
+    }
+    assert((size_t)(p - ptbuf) == len);
 
     return len;
 }
@@ -222,15 +240,21 @@ static int default_generate_reset_token(quicly_cid_encryptor_t *_self, void *tok
     return 1;
 }
 
-quicly_cid_encryptor_t *quicly_new_default_cid_encryptor(ptls_cipher_algorithm_t *cid_cipher,
-                                                         ptls_cipher_algorithm_t *reset_token_cipher, ptls_hash_algorithm_t *hash,
-                                                         ptls_iovec_t key)
+quicly_cid_encryptor_t *quicly_new_cid_encryptor(ptls_cipher_algorithm_t *cid_cipher, ptls_cipher_algorithm_t *reset_token_cipher,
+                                                 ptls_hash_algorithm_t *hash, ptls_iovec_t key, size_t cid_len)
 {
     struct st_quicly_default_encrypt_cid_t *self = NULL;
     uint8_t digestbuf[PTLS_MAX_DIGEST_SIZE], keybuf[PTLS_MAX_SECRET_SIZE];
+    uint8_t gen_bits = 0;
 
-    assert(cid_cipher->block_size == 8 || cid_cipher->block_size == 16);
+    assert(cid_len == 8 || cid_len == 12 || cid_len == 16 || cid_len == 19);
+    assert(cid_cipher->block_size == cid_len || strcmp(cid_cipher->name, "QUICLB") == 0);
     assert(reset_token_cipher->block_size == 16);
+    if (cid_len == 12) {
+        gen_bits = 32;
+    } else if (cid_len == 19) {
+        gen_bits = 24;
+    }
 
     if (key.len > hash->block_size) {
         if (ptls_calc_hash(hash, digestbuf, key.base, key.len) != 0)
@@ -240,7 +264,10 @@ quicly_cid_encryptor_t *quicly_new_default_cid_encryptor(ptls_cipher_algorithm_t
 
     if ((self = malloc(sizeof(*self))) == NULL)
         goto Fail;
-    *self = (struct st_quicly_default_encrypt_cid_t){{default_encrypt_cid, default_decrypt_cid, default_generate_reset_token}};
+    *self = (struct st_quicly_default_encrypt_cid_t){
+        .super = {default_encrypt_cid, default_decrypt_cid, default_generate_reset_token, NULL, gen_bits},
+        .cid_len = (uint8_t)cid_len,
+    };
 
     if (ptls_hkdf_expand_label(hash, keybuf, cid_cipher->key_size, key, "cid", ptls_iovec_init(NULL, 0), "") != 0)
         goto Fail;
@@ -252,6 +279,12 @@ quicly_cid_encryptor_t *quicly_new_default_cid_encryptor(ptls_cipher_algorithm_t
         goto Fail;
     if ((self->reset_token_ctx = ptls_cipher_new(reset_token_cipher, 1, keybuf)) == NULL)
         goto Fail;
+    if (cid_len > QUICLY_STATELESS_RESET_TOKEN_LEN) {
+        if (ptls_hkdf_expand_label(hash, keybuf, reset_token_cipher->key_size, key, "reset2", ptls_iovec_init(NULL, 0), "") != 0)
+            goto Fail;
+        if ((self->reset_token_tail_ctx = ptls_cipher_new(reset_token_cipher, 1, keybuf)) == NULL)
+            goto Fail;
+    }
 
     ptls_clear_memory(digestbuf, sizeof(digestbuf));
     ptls_clear_memory(keybuf, sizeof(keybuf));
@@ -265,11 +298,21 @@ Fail:
             ptls_cipher_free(self->cid_decrypt_ctx);
         if (self->reset_token_ctx != NULL)
             ptls_cipher_free(self->reset_token_ctx);
+        if (self->reset_token_tail_ctx != NULL)
+            ptls_cipher_free(self->reset_token_tail_ctx);
         free(self);
     }
     ptls_clear_memory(digestbuf, sizeof(digestbuf));
     ptls_clear_memory(keybuf, sizeof(keybuf));
     return NULL;
+}
+
+quicly_cid_encryptor_t *quicly_new_default_cid_encryptor(ptls_cipher_algorithm_t *cid_cipher,
+                                                         ptls_cipher_algorithm_t *reset_token_cipher, ptls_hash_algorithm_t *hash,
+                                                         ptls_iovec_t key)
+{
+    assert(cid_cipher->block_size == 8 || cid_cipher->block_size == 16);
+    return quicly_new_cid_encryptor(cid_cipher, reset_token_cipher, hash, key, cid_cipher->block_size);
 }
 
 void quicly_free_default_cid_encryptor(quicly_cid_encryptor_t *_self)
@@ -279,6 +322,8 @@ void quicly_free_default_cid_encryptor(quicly_cid_encryptor_t *_self)
     ptls_cipher_free(self->cid_encrypt_ctx);
     ptls_cipher_free(self->cid_decrypt_ctx);
     ptls_cipher_free(self->reset_token_ctx);
+    if (self->reset_token_tail_ctx != NULL)
+        ptls_cipher_free(self->reset_token_tail_ctx);
     free(self);
 }
 
