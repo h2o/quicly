@@ -6687,6 +6687,139 @@ static void test_multipath_scaling_and_churn(void)
     }
 }
 
+static int abandon_emit_invoked;
+
+static void abandon_active_path_on_send_emit(quicly_stream_t *stream, size_t off, void *dst, size_t *len, int *wrote_all)
+{
+    quicly_streambuf_egress_emit(stream, off, dst, len, wrote_all);
+    if (!abandon_emit_invoked) {
+        abandon_emit_invoked = 1;
+        ok(quicly_abandon_path(stream->conn, 1, QUICLY_PATH_ABANDON_ERROR_APPLICATION) == 0);
+        /* duplicate abandonment and abandoning the last surviving path in the same batch must fail */
+        ok(quicly_abandon_path(stream->conn, 1, QUICLY_PATH_ABANDON_ERROR_APPLICATION) == QUICLY_ERROR_PACKET_IGNORED);
+        ok(quicly_abandon_path(stream->conn, 0, QUICLY_PATH_ABANDON_ERROR_APPLICATION) == QUICLY_ERROR_PACKET_IGNORED);
+        ok(!quicly_is_path_available(stream->conn, 1));
+    }
+}
+
+static int sched_abandon_after_send;
+
+static quicly_error_t abandon_after_send_path_sched_do_send(quicly_path_scheduler_t *sched, quicly_conn_t *conn,
+                                                            quicly_send_context_t *s)
+{
+    if (sched_abandon_after_send && quicly_is_path_available(conn, 1)) {
+        sched_abandon_after_send = 0;
+        size_t sent = 0;
+        quicly_error_t ret = quicly_send_on_path(conn, s, 1, &sent);
+        if (ret != 0)
+            return ret;
+        ok(sent != 0);
+        /* arm a finite loss_time before abandoning to exercise the post-scheduler consistency check */
+        conn->path_spaces[1]->recovery->loss.loss_time = quic_now + 10;
+        ok(quicly_abandon_path(conn, 1, QUICLY_PATH_ABANDON_ERROR_UNSTABLE_OR_POOR) == 0);
+        return 0;
+    }
+    return quicly_default_path_scheduler.do_send(&quicly_default_path_scheduler, conn, s);
+}
+
+static void test_multipath_abandon_during_send(void)
+{
+    int64_t saved_now = quic_now;
+
+    /* case 1: on_send_emit abandons the path currently constructing its packet; dead path must not strand stream data or
+     * PATH_ABANDON */
+    {
+        quicly_conn_t *client, *server;
+        quicly_context_t saved_ctx = setup_multipath_regression_peers_limit(&client, &server, 0, 2);
+        open_multipath_test_path(client);
+        multipath_run(client, server, 25, -1, -1);
+        ok(quicly_is_path_available(client, 1));
+
+        /* favor path 1 in min-RTT scheduling while keeping path 0 available */
+        client->path_spaces[1]->recovery->loss.rtt.latest = 1.0f;
+        client->path_spaces[1]->recovery->loss.rtt.smoothed = 5.0f;
+        client->path_spaces[0]->recovery->loss.rtt.latest = 1.0f;
+        client->path_spaces[0]->recovery->loss.rtt.smoothed = 50.0f;
+
+        quicly_stream_t *s1, *s2;
+        quicly_stream_callbacks_t cbs = stream_callbacks;
+        cbs.on_send_emit = abandon_active_path_on_send_emit;
+        abandon_emit_invoked = 0;
+
+        ok(quicly_open_stream(client, &s1, 0) == 0);
+        s1->callbacks = &cbs;
+        ok(quicly_streambuf_egress_write(s1, "hello", 5) == 0);
+        ok(quicly_streambuf_egress_shutdown(s1) == 0);
+
+        ok(quicly_open_stream(client, &s2, 0) == 0);
+        ok(quicly_streambuf_egress_write(s2, "world", 5) == 0);
+        ok(quicly_streambuf_egress_shutdown(s2) == 0);
+
+        /* build batch on path 1 and drop the returned datagram to simulate path 1 going dead */
+        quicly_address_t dest, src;
+        struct iovec dgrams[4];
+        uint8_t buf[6000];
+        size_t num_dgrams = PTLS_ELEMENTSOF(dgrams);
+        ok(quicly_send(client, &dest, &src, dgrams, &num_dgrams, buf, sizeof(buf)) == 0);
+        ok(abandon_emit_invoked == 1 && num_dgrams == 1 && ntohs(src.sin.sin_port) == 20000);
+        ok(client->path_spaces[1]->addrs[0]->abandoned && !client->path_spaces[1]->abandon_deferred);
+        ok(client->path_spaces[1]->path_abandon.sender == QUICLY_SENDER_STATE_SEND);
+        ok(client->path_spaces[1]->recovery->loss.sentmap.bytes_in_flight == 0);
+        /* s2 was not pulled onto path 1 after s1 abandoned it, and s1's range was requeued by deferred teardown */
+        ok(s2->sendstate.size_inflight == 0);
+        ok(s1->sendstate.pending.num_ranges == 1 && s1->sendstate.pending.ranges[0].start == 0);
+
+        /* drop all traffic on path 1; surviving path 0 must deliver PATH_ABANDON and complete both streams */
+        multipath_run(client, server, 40, 20000, 10000);
+        ok(server->super.stats.num_frames_received.path_abandon >= 1);
+        ok(quicly_sendstate_transfer_complete(&s1->sendstate));
+        ok(quicly_sendstate_transfer_complete(&s2->sendstate));
+
+        quicly_free(client);
+        quicly_free(server);
+        quicly_free_default_cid_encryptor(quic_ctx.cid_encryptor);
+        quic_ctx = saved_ctx;
+    }
+
+    /* case 2: custom path scheduler abandons path 1 after quicly_send_on_path returns with finite loss_time */
+    {
+        static quicly_path_scheduler_t custom_sched = {.do_send = abandon_after_send_path_sched_do_send};
+        quicly_conn_t *client, *server;
+        quicly_context_t saved_ctx = setup_multipath_regression_peers_limit(&client, &server, 0, 2);
+        quic_ctx.path_scheduler = &custom_sched;
+        open_multipath_test_path(client);
+        multipath_run(client, server, 25, -1, -1);
+        ok(quicly_is_path_available(client, 1));
+
+        quicly_stream_t *s1;
+        ok(quicly_open_stream(client, &s1, 0) == 0);
+        ok(quicly_streambuf_egress_write(s1, "requeue-me", 10) == 0);
+        ok(quicly_streambuf_egress_shutdown(s1) == 0);
+
+        sched_abandon_after_send = 1;
+        quicly_address_t dest, src;
+        struct iovec dgrams[4];
+        uint8_t buf[6000];
+        size_t num_dgrams = PTLS_ELEMENTSOF(dgrams);
+        /* exercises assert_consistency() after post-send abandonment and drops the returned path 1 batch */
+        ok(quicly_send(client, &dest, &src, dgrams, &num_dgrams, buf, sizeof(buf)) == 0);
+        ok(sched_abandon_after_send == 0 && num_dgrams == 1 && ntohs(src.sin.sin_port) == 20000);
+        ok(client->path_spaces[1]->recovery->loss.loss_time == INT64_MAX);
+        ok(client->path_spaces[1]->recovery->loss.alarm_at == INT64_MAX);
+
+        multipath_run(client, server, 40, 20000, 10000);
+        ok(server->super.stats.num_frames_received.path_abandon >= 1);
+        ok(quicly_sendstate_transfer_complete(&s1->sendstate));
+
+        quicly_free(client);
+        quicly_free(server);
+        quicly_free_default_cid_encryptor(quic_ctx.cid_encryptor);
+        quic_ctx = saved_ctx;
+    }
+
+    quic_now = saved_now;
+}
+
 int main(int argc, char **argv)
 {
     if (argc == 2 && strcmp(argv[1], "--active-connection-id-limit") == 0) {
@@ -6842,6 +6975,7 @@ int main(int argc, char **argv)
     subtest("multipath-scheduling", test_multipath_scheduling);
     subtest("multipath-custom-recovery", test_multipath_custom_recovery);
     subtest("multipath-scaling-and-churn", test_multipath_scaling_and_churn);
+    subtest("multipath-abandon-during-send", test_multipath_abandon_during_send);
 
     subtest("stats-foreach", test_stats_foreach);
 

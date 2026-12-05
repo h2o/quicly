@@ -1418,7 +1418,9 @@ quicly_error_t quicly_open_path(quicly_conn_t *conn, struct sockaddr *remote_add
  */
 quicly_error_t quicly_set_path_status(quicly_conn_t *conn, uint32_t path_id, int is_backup);
 /**
- * abandons a path and schedules PATH_ABANDON (RFC 10069); at least one other usable path must exist
+ * abandons a path and schedules PATH_ABANDON (RFC 10069); at least one other usable path must exist. when invoked from a send
+ * callback on the path currently building a packet batch, teardown is deferred until the batch finishes committing so that
+ * `quicly_send` may still return that batch while requeuing its reliable frames and scheduling PATH_ABANDON for a surviving path.
  */
 quicly_error_t quicly_abandon_path(quicly_conn_t *conn, uint32_t path_id, uint64_t error_code);
 /**
