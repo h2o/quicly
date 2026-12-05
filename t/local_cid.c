@@ -306,6 +306,7 @@ static quicly_cid_encryptor_t test_recycle_encryptor = {
     .encrypt_cid = gen_encrypt_cid,
     .decrypt_cid = gen_decrypt_cid,
     .get_key_generation = get_key_generation,
+    .cid_gen_bits = 32,
 };
 
 static void test_recycle_slots_with_cid_gen(void)
@@ -331,7 +332,14 @@ static void test_recycle_slots_with_cid_gen(void)
         memcpy(seen_cids[seen_count++], set.cids[0].cid.cid, 16);
         send_and_ack_all(&set);
     }
+
+    /* temporary tag exhaustion during key rotation must retry and succeed once busy tags are released */
+    uint64_t saved_in_use[4];
+    memcpy(saved_in_use, alloc.in_use, sizeof(saved_in_use));
+    memset(alloc.in_use, 0xff, sizeof(alloc.in_use));
     ++test_key_generation;
+    ok(!quicly_local_cid_rotate(&set, &exhausted) && exhausted);
+    memcpy(alloc.in_use, saved_in_use, sizeof(saved_in_use));
     ok(quicly_local_cid_rotate(&set, &exhausted) && !exhausted);
     for (size_t i = 0; i < PTLS_ELEMENTSOF(set.cids); ++i) {
         if (set.cids[i].state == QUICLY_LOCAL_CID_STATE_PENDING)

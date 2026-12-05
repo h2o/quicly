@@ -64,7 +64,7 @@ typedef struct st_quicly_cid_plaintext_t {
      */
     uint64_t node_id;
     /**
-     * per-slot generation incremented when a retired CID slot is recycled; encoded by 16-byte CID ciphers
+     * per-slot generation incremented when a retired CID slot is recycled; encoded when `cid_gen_bits != 0`
      */
     uint32_t cid_gen;
 } quicly_cid_plaintext_t;
@@ -102,6 +102,10 @@ typedef struct st_quicly_cid_encryptor_t {
      * issued to the peer, so that the connection survives the removal of the old key.
      */
     uint64_t (*get_key_generation)(struct st_quicly_cid_encryptor_t *self);
+    /**
+     * number of low-order bits of `quicly_cid_plaintext_t::cid_gen` (0..32) preserved in the wire CID; 0 disables tag recycling
+     */
+    uint8_t cid_gen_bits;
 } quicly_cid_encryptor_t;
 
 static void quicly_set_cid(quicly_cid_t *dest, ptls_iovec_t src);

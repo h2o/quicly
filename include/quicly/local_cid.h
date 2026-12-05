@@ -66,7 +66,6 @@ typedef struct st_quicly_local_cid_alloc_t {
     uint32_t *next_gen;
     uint64_t in_use[4];
     uint8_t next_tag;
-    uint8_t recycle_mode;
 } quicly_local_cid_alloc_t;
 
 /**

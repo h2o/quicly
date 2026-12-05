@@ -881,12 +881,14 @@ static inline int multipath_is_ready(quicly_conn_t *conn)
 
 static quicly_error_t reject_path_for_resource_limit(quicly_conn_t *conn, uint32_t path_id)
 {
-    quicly_error_t ret =
-        enqueue_retired_path_abandon(conn, path_id, QUICLY_PATH_ABANDON_ERROR_RESOURCE_LIMIT, QUICLY_SENDER_STATE_SEND);
+    quicly_error_t ret = mark_path_id_abandoned(conn, path_id);
     if (ret != 0)
         return ret;
-    if ((ret = mark_path_id_abandoned(conn, path_id)) != 0)
+    if ((ret = enqueue_retired_path_abandon(conn, path_id, QUICLY_PATH_ABANDON_ERROR_RESOURCE_LIMIT,
+                                            QUICLY_SENDER_STATE_SEND)) != 0) {
+        quicly_ranges_subtract(&conn->abandoned_paths, path_id, (uint64_t)path_id + 1);
         return ret;
+    }
     if (path_id <= conn->super.remote.max_path_id && multipath_is_ready(conn))
         conn->egress.pending_flows |= QUICLY_PENDING_FLOW_OTHERS_BIT;
     return 0;
@@ -1334,6 +1336,7 @@ size_t quicly_decode_packet(quicly_context_t *ctx, quicly_decoded_packet_t *pack
         switch (packet->octets.base[0] & QUICLY_PACKET_TYPE_BITMASK) {
         case QUICLY_PACKET_TYPE_INITIAL:
         case QUICLY_PACKET_TYPE_0RTT:
+            packet->cid.dest.plaintext = (quicly_cid_plaintext_t){0};
             if (ctx->cid_encryptor == NULL || packet->cid.dest.encrypted.len == 0 ||
                 ctx->cid_encryptor->decrypt_cid(ctx->cid_encryptor, &packet->cid.dest.plaintext, packet->cid.dest.encrypted.base,
                                                 packet->cid.dest.encrypted.len) == SIZE_MAX)
@@ -1344,6 +1347,7 @@ size_t quicly_decode_packet(quicly_context_t *ctx, quicly_decoded_packet_t *pack
             if (ctx->cid_encryptor != NULL) {
                 if (packet->cid.dest.encrypted.len == 0)
                     goto Error;
+                packet->cid.dest.plaintext = (quicly_cid_plaintext_t){0};
                 if (ctx->cid_encryptor->decrypt_cid(ctx->cid_encryptor, &packet->cid.dest.plaintext,
                                                     packet->cid.dest.encrypted.base, packet->cid.dest.encrypted.len) == SIZE_MAX)
                     goto Error;
@@ -1399,6 +1403,7 @@ size_t quicly_decode_packet(quicly_context_t *ctx, quicly_decoded_packet_t *pack
         if (ctx->cid_encryptor != NULL) {
             if (src_end - src < QUICLY_MAX_CID_LEN_V1)
                 goto Error;
+            packet->cid.dest.plaintext = (quicly_cid_plaintext_t){0};
             size_t local_cidl = ctx->cid_encryptor->decrypt_cid(ctx->cid_encryptor, &packet->cid.dest.plaintext, src, 0);
             if (local_cidl == SIZE_MAX)
                 goto Error;
@@ -3227,6 +3232,12 @@ static quicly_error_t do_delete_path(quicly_conn_t *conn, size_t path_index)
     if (path->abandoned)
         return cand_index == 0 ? 0 : destroy_path_state(conn, path_index);
 
+    if (cand_index == 0 && quicly_is_multipath(conn)) {
+        quicly_error_t ret = mark_path_id_abandoned(conn, path->path_id);
+        if (ret != 0)
+            return ret;
+    }
+
     abandon_path_address(conn, path);
 
     /* candidate addresses share loss and PN state with the active address, but own their bound DCID */
@@ -3239,16 +3250,13 @@ static quicly_error_t do_delete_path(quicly_conn_t *conn, size_t path_index)
             path->path_space->path_abandon.error_code = 0;
             conn->egress.pending_flows |= QUICLY_PENDING_FLOW_OTHERS_BIT;
         }
-        quicly_error_t ret = mark_path_id_abandoned(conn, path->path_id);
-        if (ret != 0)
-            return ret;
         for (size_t i = 1; i < PTLS_ELEMENTSOF(path->path_space->addrs); ++i) {
             struct st_quicly_conn_path_t *candidate = path->path_space->addrs[i];
             if (candidate != NULL)
                 abandon_path_address(conn, candidate);
         }
         clear_datagram_queue(&path->path_space->recovery->datagram_frame_payloads);
-        ret = retire_all_remote_cids(conn, path->path_space);
+        quicly_error_t ret = retire_all_remote_cids(conn, path->path_space);
         if (ret != 0)
             return ret;
     } else {
@@ -9999,6 +10007,8 @@ static quicly_error_t handle_path_abandon_frame(quicly_conn_t *conn, struct st_q
         return QUICLY_TRANSPORT_ERROR_NO_VIABLE_PATH;
 
     /* echo the frame and retire all peer CIDs immediately; address and PN state remain for the 3-PTO retention interval */
+    if ((ret = mark_path_id_abandoned(conn, (uint32_t)frame.path_id)) != 0)
+        return ret;
     ps->peer_abandon_received = 1;
     ps->path_status.sender = QUICLY_SENDER_STATE_NONE;
     if (ps->path_abandon.sender == QUICLY_SENDER_STATE_NONE) {
@@ -10011,8 +10021,6 @@ static quicly_error_t handle_path_abandon_frame(quicly_conn_t *conn, struct st_q
     if (ps->addrs[0] != NULL)
         return do_delete_path(conn, ps_index);
 
-    if ((ret = mark_path_id_abandoned(conn, (uint32_t)frame.path_id)) != 0)
-        return ret;
     if (ps->recovery != NULL)
         clear_datagram_queue(&ps->recovery->datagram_frame_payloads);
     int has_any_addr = 0;
@@ -11908,6 +11916,8 @@ quicly_error_t quicly_abandon_path(quicly_conn_t *conn, uint32_t path_id, uint64
     if (!has_other_path)
         goto Exit;
 
+    if ((ret = mark_path_id_abandoned(conn, path_id)) != 0)
+        goto Exit;
     ps->path_status.sender = QUICLY_SENDER_STATE_NONE;
     ps->path_abandon.error_code = error_code;
     ps->path_abandon.sender = QUICLY_SENDER_STATE_SEND;

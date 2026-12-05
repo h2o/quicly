@@ -59,7 +59,7 @@ extern "C" {
 #endif
 /* maximum address tuples retained per path space (1 active + candidates) */
 #ifndef QUICLY_MAX_PATH_ADDRESSES
-#define QUICLY_MAX_PATH_ADDRESSES 2
+#define QUICLY_MAX_PATH_ADDRESSES QUICLY_LOCAL_ACTIVE_CONNECTION_ID_LIMIT
 #endif
 #define QUICLY_MAX_MP_PATH_ID UINT32_MAX
 #define QUICLY_MIN_ACTIVE_CONNECTION_ID_LIMIT 2
