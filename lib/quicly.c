@@ -375,6 +375,7 @@ typedef struct st_quicly_path_space_t {
     uint8_t is_backup : 1;
     uint8_t peer_status_known : 1;
     uint8_t peer_abandon_received : 1;
+    uint8_t abandon_deferred : 1;
     /* Allocated when the first address is attached and retained for the lifetime of this path ID. */
     quicly_path_recovery_t *recovery;
 } quicly_path_space_t;
@@ -557,6 +558,7 @@ struct st_quicly_conn_t {
          * the chosen entry of `quicly_context_t::egress[]`
          */
         uint8_t alt_ctx;
+        quicly_path_space_t *sending_ps;
         quicly_datagram_queue_t datagram_frame_payloads;
     } egress;
     /**
@@ -3266,7 +3268,15 @@ static quicly_error_t do_delete_path(quicly_conn_t *conn, size_t path_index)
     }
 
     /* keep PN/CID state for retention while making reliable frames pending elsewhere */
-    return update_path_sentmap(conn, path->path_space, QUICLY_SENTMAP_EVENT_LOST, ~0u, NULL, 0);
+    if (quicly_sentmap_is_open(&path->path_space->recovery->loss.sentmap))
+        quicly_sentmap_commit(&path->path_space->recovery->loss.sentmap, 0, 0);
+    quicly_error_t ret = update_path_sentmap(conn, path->path_space, QUICLY_SENTMAP_EVENT_LOST, ~0u, NULL, 0);
+    if (cand_index == 0 && path->path_space->recovery->loss.sentmap.bytes_in_flight == 0 &&
+        !(ps_index == 0 && conn->super.remote.address_validation.send_probe)) {
+        path->path_space->recovery->loss.loss_time = INT64_MAX;
+        path->path_space->recovery->loss.alarm_at = INT64_MAX;
+    }
+    return ret;
 }
 
 static quicly_error_t delete_path(quicly_conn_t *conn, size_t path_index)
@@ -6510,7 +6520,8 @@ int quicly_stream_can_send(quicly_stream_t *stream, int at_stream_level)
 
 int quicly_can_send_data(quicly_conn_t *conn, quicly_send_context_t *s)
 {
-    return s->num_datagrams < s->max_datagrams;
+    struct st_quicly_conn_path_t *path = get_send_path(conn, s);
+    return s->num_datagrams < s->max_datagrams && !path->abandoned && !path->path_space->abandon_deferred;
 }
 
 /**
@@ -6581,7 +6592,7 @@ quicly_error_t quicly_send_stream(quicly_stream_t *stream, quicly_send_context_t
     if (stream->stream_id < 0) {
         if ((ret = allocate_ack_eliciting_frame(stream->conn, s,
                                                 1 + quicly_encodev_capacity(off) + 2 /* type + offset + len + 1-byte payload */,
-                                                &sent, on_ack_stream)) != 0)
+                                                &sent, on_ack_noop)) != 0)
             return ret;
         dst = s->dst;
         *dst++ = QUICLY_FRAME_TYPE_CRYPTO;
@@ -6600,7 +6611,7 @@ quicly_error_t quicly_send_stream(quicly_stream_t *stream, quicly_send_context_t
             assert(!quicly_sendstate_is_open(&stream->sendstate));
             /* special case for emitting FIN only */
             header[0] |= QUICLY_FRAME_TYPE_STREAM_BIT_FIN;
-            if ((ret = allocate_ack_eliciting_frame(stream->conn, s, hp - header, &sent, on_ack_stream)) != 0)
+            if ((ret = allocate_ack_eliciting_frame(stream->conn, s, hp - header, &sent, on_ack_noop)) != 0)
                 return ret;
             if (hp - header != s->dst_end - s->dst) {
                 header[0] |= QUICLY_FRAME_TYPE_STREAM_BIT_LEN;
@@ -6613,7 +6624,7 @@ quicly_error_t quicly_send_stream(quicly_stream_t *stream, quicly_send_context_t
             is_fin = 1;
             goto UpdateState;
         }
-        if ((ret = allocate_ack_eliciting_frame(stream->conn, s, hp - header + 1, &sent, on_ack_stream)) != 0)
+        if ((ret = allocate_ack_eliciting_frame(stream->conn, s, hp - header + 1, &sent, on_ack_noop)) != 0)
             return ret;
         dst = s->dst;
         memcpy(dst, header, hp - header);
@@ -6710,6 +6721,7 @@ UpdateState:
     sent->data.stream.args.start = off;
     sent->data.stream.args.end = off + len;
     sent->data.stream.args.eos_type = is_fin ? QUICLY_SENDSTATE_EOS_TYPE_FIN : QUICLY_SENDSTATE_EOS_TYPE_NONE;
+    sent->acked = on_ack_stream;
 
     return 0;
 }
@@ -7913,6 +7925,9 @@ static quicly_error_t do_send(quicly_conn_t *conn, quicly_send_context_t *s)
     size_t min_packets_to_send = 0, orig_bytes_inflight = 0, path_dgrams_consumed = 0, conn_dgrams_consumed = 0;
     quicly_error_t ret = 0;
 
+    assert(conn->egress.sending_ps == NULL);
+    conn->egress.sending_ps = send_ps;
+
     if (path == send_ps->addrs[0] && (ret = service_path_loss_alarm(conn, send_ps, &min_packets_to_send, &restrict_sending)) != 0)
         goto Exit;
     if (min_packets_to_send > s->max_datagrams - s->num_datagrams)
@@ -8096,6 +8111,8 @@ static quicly_error_t do_send(quicly_conn_t *conn, quicly_send_context_t *s)
                 if (!s->maintenance_only && !s->suppress_streams &&
                     (ret = conn->super.ctx->stream_scheduler->do_send(conn->super.ctx->stream_scheduler, conn, s)) != 0)
                     goto Exit;
+                if (send_ps->abandon_deferred || path->abandoned)
+                    goto Exit;
                 /* once more, send control frames related to streams, as the state might have changed */
                 if ((ret = send_stream_control_frames(conn, s)) != 0)
                     goto Exit;
@@ -8188,12 +8205,21 @@ Exit:
         if (conn_dgrams_consumed != 0)
             unmark_datagram_queue(&conn->egress.datagram_frame_payloads);
     }
+    conn->egress.sending_ps = NULL;
+    if (send_ps->abandon_deferred) {
+        send_ps->abandon_deferred = 0;
+        send_ps->path_abandon.sender = QUICLY_SENDER_STATE_SEND;
+        conn->egress.pending_flows |= QUICLY_PENDING_FLOW_OTHERS_BIT;
+        quicly_error_t abandon_ret = do_delete_path(conn, find_path_space_slot(conn, send_ps));
+        if (ret == 0)
+            ret = abandon_ret;
+    }
     if (ret == 0) {
         /* update timers, cc and delivery rate estimator states */
         int can_send_stream_data = scheduler_can_send(conn);
-        int path_can_send_stream = can_send_stream_data && path == send_ps->addrs[0] && !s->maintenance_only &&
+        int path_can_send_stream = can_send_stream_data && path == send_ps->addrs[0] && !path->abandoned && !s->maintenance_only &&
                                    !s->suppress_streams && !path->probe_only && path_is_validated(path);
-        update_send_alarm(conn, can_send_stream_data, path == send_ps->addrs[0] ? send_ps : NULL);
+        update_send_alarm(conn, can_send_stream_data, !path->abandoned && path == send_ps->addrs[0] ? send_ps : NULL);
         update_ratemeter(conn, send_ps, path_can_send_stream, s->num_datagrams == s->max_datagrams,
                          pacer_can_send_at(send_ps) > conn->stash.now);
         if (!restrict_sending && send_ps->recovery->loss.sentmap.bytes_in_flight >= send_ps->recovery->cc.cwnd) {
@@ -8210,7 +8236,8 @@ Exit:
 void quicly_send_datagram_frames_path(quicly_conn_t *conn, size_t path_index, ptls_iovec_t *datagrams, size_t num_datagrams)
 {
     struct st_quicly_conn_path_t *path = get_path(conn, path_index);
-    if (num_datagrams == 0 || path == NULL || path != path->path_space->addrs[0] || path->abandoned)
+    if (num_datagrams == 0 || path == NULL || path != path->path_space->addrs[0] || path->abandoned ||
+        path->path_space->abandon_deferred)
         return;
     size_t enqueued = enqueue_datagram_queue(conn, &path->path_space->recovery->datagram_frame_payloads, datagrams, num_datagrams);
     if (enqueued != 0 && !path->probe_only && path_is_validated(path) &&
@@ -8231,7 +8258,7 @@ void quicly_send_datagram_frames(quicly_conn_t *conn, ptls_iovec_t *datagrams, s
     size_t max_ps = quicly_is_multipath(conn) ? QUICLY_MAX_PATH_SPACES : 1;
     for (size_t i = 0; i < max_ps; ++i) {
         quicly_path_space_t *ps = conn->path_spaces[i];
-        if (ps != NULL && ps->addrs[0] != NULL && !ps->addrs[0]->abandoned && !ps->addrs[0]->probe_only &&
+        if (ps != NULL && ps->addrs[0] != NULL && !ps->addrs[0]->abandoned && !ps->abandon_deferred && !ps->addrs[0]->probe_only &&
             path_is_validated(ps->addrs[0]) && ps->recovery->loss.sentmap.bytes_in_flight >= ps->recovery->cc.cwnd) {
             lock_now(conn, 1);
             update_ratemeter(conn, ps, scheduler_can_send(conn), 0, 0);
@@ -8243,7 +8270,7 @@ void quicly_send_datagram_frames(quicly_conn_t *conn, ptls_iovec_t *datagrams, s
 size_t quicly_get_num_datagram_frames_path(quicly_conn_t *conn, size_t path_index)
 {
     struct st_quicly_conn_path_t *path = get_path(conn, path_index);
-    if (path == NULL || path != path->path_space->addrs[0] || path->abandoned)
+    if (path == NULL || path != path->path_space->addrs[0] || path->abandoned || path->path_space->abandon_deferred)
         return 0;
     return path->path_space->recovery->datagram_frame_payloads.count;
 }
@@ -8251,7 +8278,7 @@ size_t quicly_get_num_datagram_frames_path(quicly_conn_t *conn, size_t path_inde
 size_t quicly_get_max_datagram_frames_path(quicly_conn_t *conn, size_t path_index)
 {
     struct st_quicly_conn_path_t *path = get_path(conn, path_index);
-    if (path == NULL || path != path->path_space->addrs[0] || path->abandoned)
+    if (path == NULL || path != path->path_space->addrs[0] || path->abandoned || path->path_space->abandon_deferred)
         return 0;
     return datagram_queue_limit(conn);
 }
@@ -8334,8 +8361,8 @@ static quicly_error_t do_send_closed(quicly_conn_t *conn, quicly_send_context_t 
 int quicly_is_path_available(quicly_conn_t *conn, size_t path_index)
 {
     struct st_quicly_conn_path_t *path = get_path(conn, path_index);
-    return path != NULL && path == path->path_space->addrs[0] && !path->abandoned && !path->probe_only && path_is_validated(path) &&
-           path_has_usable_dcid(path);
+    return path != NULL && path == path->path_space->addrs[0] && !path->abandoned && !path->path_space->abandon_deferred &&
+           !path->probe_only && path_is_validated(path) && path_has_usable_dcid(path);
 }
 
 quicly_error_t quicly_send_on_path(quicly_conn_t *conn, quicly_send_context_t *s, size_t path_index, size_t *packets_sent)
@@ -8343,9 +8370,9 @@ quicly_error_t quicly_send_on_path(quicly_conn_t *conn, quicly_send_context_t *s
     if (packets_sent != NULL)
         *packets_sent = 0;
     struct st_quicly_conn_path_t *path = get_path(conn, path_index);
-    if (path == NULL || path != path->path_space->addrs[0] || path->probe_only || !path_is_validated(path) ||
-        !path_can_send_packet(conn, path_index) || s->num_datagrams == s->max_datagrams ||
-        (s->num_datagrams != 0 && s->path_index != path_index))
+    if (path == NULL || path != path->path_space->addrs[0] || path->abandoned || path->path_space->abandon_deferred ||
+        path->probe_only || !path_is_validated(path) || !path_can_send_packet(conn, path_index) ||
+        s->num_datagrams == s->max_datagrams || (s->num_datagrams != 0 && s->path_index != path_index))
         return 0;
 
     size_t num_datagrams_before = s->num_datagrams;
@@ -11794,7 +11821,7 @@ int quicly_get_path_stats(quicly_conn_t *conn, size_t path_index, quicly_path_st
         .pto_count = ps->recovery->loss.pto_count,
         .peer_is_backup = ps->is_backup,
         .probe_only = path->probe_only,
-        .abandoned = path->abandoned,
+        .abandoned = path->abandoned || ps->abandon_deferred,
         .validated = path->initial ? conn->super.remote.address_validation.validated != 0 : path->validated != 0,
     };
     return 0;
@@ -11874,7 +11901,7 @@ quicly_error_t quicly_abandon_path(quicly_conn_t *conn, uint32_t path_id, uint64
     lock_now(conn, 1);
     quicly_error_t ret = QUICLY_ERROR_PACKET_IGNORED;
     quicly_path_space_t *ps = find_path_space_by_id(conn, path_id);
-    if (ps == NULL || ps->addrs[0] == NULL || ps->addrs[0]->abandoned)
+    if (ps == NULL || ps->addrs[0] == NULL || ps->addrs[0]->abandoned || ps->abandon_deferred)
         goto Exit;
 
     /* require another validated active path that can carry PATH_ABANDON */
@@ -11894,9 +11921,17 @@ quicly_error_t quicly_abandon_path(quicly_conn_t *conn, uint32_t path_id, uint64
         goto Exit;
     ps->path_status.sender = QUICLY_SENDER_STATE_NONE;
     ps->path_abandon.error_code = error_code;
+    if (conn->egress.sending_ps == ps) {
+        /* defer teardown until the in-progress send batch commits */
+        ps->abandon_deferred = 1;
+        ret = 0;
+        goto Exit;
+    }
     ps->path_abandon.sender = QUICLY_SENDER_STATE_SEND;
     conn->egress.pending_flows |= QUICLY_PENDING_FLOW_OTHERS_BIT;
     ret = do_delete_path(conn, find_path_space_slot(conn, ps));
+    if (ret == 0)
+        update_send_alarm(conn, scheduler_can_send(conn), NULL);
 
 Exit:
     unlock_now(conn);
