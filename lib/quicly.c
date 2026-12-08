@@ -461,6 +461,10 @@ struct st_quicly_conn_t {
          */
         uint8_t try_jumpstart : 1;
         /**
+         * if the flow is CC-limited, as last determined by `update_rate_limit`
+         */
+        uint8_t is_cc_limited : 1;
+        /**
          * payload of DATAGRAM frames to be sent
          */
         struct {
@@ -1610,6 +1614,12 @@ static int scheduler_can_send(quicly_conn_t *conn)
     return conn->super.ctx->stream_scheduler->can_send(conn->super.ctx->stream_scheduler, conn, conn_is_saturated);
 }
 
+static int in_recovery(quicly_conn_t *conn)
+{
+    uint64_t largest_acked_plus1 = conn->egress.loss.largest_acked_packet_plus1.all_;
+    return largest_acked_plus1 != 0 && largest_acked_plus1 - 1 < conn->egress.cc.recovery_end;
+}
+
 static void update_send_alarm(quicly_conn_t *conn, int can_send_stream_data, int is_after_send)
 {
     int has_outstanding = conn->egress.loss.sentmap.bytes_in_flight != 0 || conn->super.remote.address_validation.send_probe,
@@ -1618,10 +1628,8 @@ static void update_send_alarm(quicly_conn_t *conn, int can_send_stream_data, int
     /* During recovery, the alarm respects time-threshold loss detection only if bytes in flight is below CWND plus one packet;
      * i.e., when the detection causes a packet to be sent (see `do_allocate_frame`). Otherwise, the loss is detected when the next
      * ACK is processed. Outside of recovery, the alarm always respects time-threshold loss detection. */
-    uint64_t largest_acked_plus1 = conn->egress.loss.largest_acked_packet_plus1.all_;
-    int in_recovery = largest_acked_plus1 != 0 && largest_acked_plus1 - 1 < conn->egress.cc.recovery_end;
-    int use_loss_time = !in_recovery || conn->egress.loss.sentmap.bytes_in_flight <
-                                            (uint64_t)conn->egress.cc.cwnd + conn->egress.max_udp_payload_size;
+    int use_loss_time = !in_recovery(conn) || conn->egress.loss.sentmap.bytes_in_flight <
+                                                  (uint64_t)conn->egress.cc.cwnd + conn->egress.max_udp_payload_size;
 
     quicly_loss_update_alarm(&conn->egress.loss, conn->stash.now, conn->egress.last_retransmittable_sent_at, has_outstanding,
                              can_send_stream_data, handshake_is_in_progress, conn->egress.max_data.sent, is_after_send,
@@ -1634,13 +1642,14 @@ static void update_rate_limit(quicly_conn_t *conn, int has_sendable_data, int se
     int is_cwnd_limited = has_sendable_data && conn->egress.loss.sentmap.bytes_in_flight >= conn->egress.cc.cwnd,
         is_ratemeter_limited = has_sendable_data && (sendbuf_full || is_cwnd_limited || pacer_limited);
 
-    if (quicly_ratemeter_is_cc_limited(&conn->egress.ratemeter) != is_ratemeter_limited) {
+    if (!is_ratemeter_limited)
+        quicly_ratemeter_on_app_limited(&conn->egress.ratemeter);
+    if (conn->egress.is_cc_limited != is_ratemeter_limited) {
+        conn->egress.is_cc_limited = is_ratemeter_limited;
         if (is_ratemeter_limited) {
-            quicly_ratemeter_enter_cc_limited(&conn->egress.ratemeter, conn->egress.packet_number);
             QUICLY_PROBE(ENTER_CC_LIMITED, conn, conn->stash.now, conn->egress.packet_number);
             QUICLY_LOG_CONN(enter_cc_limited, conn, { PTLS_LOG_ELEMENT_NUMBER(pn, conn->egress.packet_number); });
         } else {
-            quicly_ratemeter_exit_cc_limited(&conn->egress.ratemeter, conn->egress.packet_number);
             QUICLY_PROBE(EXIT_CC_LIMITED, conn, conn->stash.now, conn->egress.packet_number);
             QUICLY_LOG_CONN(exit_cc_limited, conn, { PTLS_LOG_ELEMENT_NUMBER(pn, conn->egress.packet_number); });
         }
@@ -2094,8 +2103,10 @@ static void calc_resume_sendrate(quicly_conn_t *conn, uint64_t *rate, uint32_t *
 
     quicly_ratemeter_report(&conn->egress.ratemeter, &reported);
 
-    if (reported.smoothed != 0 || reported.latest != 0) {
-        *rate = reported.smoothed > reported.latest ? reported.smoothed : reported.latest;
+    /* use the latest sample, which is the rate over the last round trip; the smoothed rate follows a drop of capacity only over
+     * several samples */
+    if (reported.latest != 0) {
+        *rate = reported.latest;
         /* Resume RTTs use integer milliseconds; round up so sub-ms samples do not become the zero (unavailable) sentinel. */
         *rtt = ceil(conn->egress.loss.rtt.minimum);
     } else {
@@ -3740,6 +3751,13 @@ static uint32_t calc_pacer_send_rate(quicly_conn_t *conn)
         } else {
             multiplier = quicly_cc_rapid_start_use_3x(&conn->egress.cc.rapid_start, &conn->egress.loss.rtt) ? 3072 : 2048;
         }
+    } else if (in_recovery(conn)) {
+        /* 2x during recovery: when slow start overflows the bottleneck queue, up to half of the packets in the last round are
+         * lost. Once inflight falls below the reduced CWND, each delivered packet then frees about two packets of inflight (one
+         * acked, one declared lost), so an ACK-clocked sender would transmit at up to 2x the bottleneck rate. Pacing at 2x keeps
+         * the sender no slower than that. Losses in congestion avoidance are fewer, so ACK clocking alone does not reach 2x there.
+         */
+        multiplier = 2048;
     } else {
         struct st_quicly_context_egress_t *ctx = get_egress_context(conn);
         multiplier = is_l4s(conn) ? ctx->pacing_multiplier_l4s : ctx->pacing_multiplier;
@@ -5462,8 +5480,10 @@ static quicly_error_t send_connection_close(quicly_conn_t *conn, size_t epoch, q
 static quicly_error_t send_new_connection_id(quicly_conn_t *conn, quicly_send_context_t *s, struct st_quicly_local_cid_t *new_cid)
 {
     quicly_sent_t *sent;
-    uint64_t retire_prior_to = 0; /* TODO */
+    uint64_t retire_prior_to = conn->super.local.cid_set.retire_prior_to;
     quicly_error_t ret;
+
+    assert(new_cid->sequence >= retire_prior_to);
 
     if ((ret = allocate_ack_eliciting_frame(
              conn, s, quicly_new_connection_id_frame_capacity(new_cid->sequence, retire_prior_to, new_cid->cid.len), &sent,
@@ -5630,7 +5650,7 @@ static int update_traffic_key_cb(ptls_update_traffic_key_t *self, ptls_t *tls, i
             quicly_linklist_is_linked(&conn->egress.pending_streams.blocked.uni))
             conn->egress.pending_flows |= QUICLY_PENDING_FLOW_OTHERS_BIT;
         /* send the first resumption token using the 0.5 RTT window */
-        if (!quicly_is_client(conn) && conn->super.ctx->generate_resumption_token != NULL) {
+        if (!quicly_is_client(conn)) {
             quicly_error_t ret64 = quicly_send_resumption_token(conn);
             assert(ret64 == 0);
         }
@@ -5686,8 +5706,8 @@ static quicly_error_t send_other_control_frames(quicly_conn_t *conn, quicly_send
         return ret;
 
     { /* NEW_CONNECTION_ID */
-        size_t i, size = quicly_local_cid_get_size(&conn->super.local.cid_set);
-        for (i = 0; i < size; i++) {
+        size_t i;
+        for (i = 0; i < PTLS_ELEMENTSOF(conn->super.local.cid_set.cids); i++) {
             /* PENDING CIDs are located at the front */
             struct st_quicly_local_cid_t *c = &conn->super.local.cid_set.cids[i];
             if (c->state != QUICLY_LOCAL_CID_STATE_PENDING)
@@ -5749,7 +5769,8 @@ static quicly_error_t do_send(quicly_conn_t *conn, quicly_send_context_t *s)
         conn->super.stats.num_initial_handshake_exceeded++;
         goto CloseNow;
     }
-    if (conn->egress.loss.alarm_at <= conn->stash.now) {
+    /* loss recovery runs only on the primary path, as the packets being sent in response are sent only on that path */
+    if (s->path_index == 0 && conn->egress.loss.alarm_at <= conn->stash.now) {
         if ((ret = quicly_loss_on_alarm(&conn->egress.loss, conn->stash.now, conn->super.remote.transport_params.max_ack_delay,
                                         conn->initial == NULL && conn->handshake == NULL, &min_packets_to_send, &restrict_sending,
                                         on_loss_detected_by_alarm)) != 0)
@@ -5887,6 +5908,10 @@ static quicly_error_t do_send(quicly_conn_t *conn, quicly_send_context_t *s)
                 for (size_t i = 0; i != conn->egress.datagram_frame_payloads.count; ++i) {
                     ptls_iovec_t *payload = conn->egress.datagram_frame_payloads.payloads + i;
                     size_t required_space = quicly_datagram_frame_capacity(*payload);
+                    /* drop frames larger than what the peer accepts, including all frames if the peer does not support DATAGRAM
+                     * frames (RFC 9221 Section 3) */
+                    if (required_space > conn->super.remote.transport_params.max_datagram_frame_size)
+                        continue;
                     if ((ret = do_allocate_frame(conn, s, required_space, ALLOCATE_FRAME_TYPE_ACK_ELICITING_NO_CC)) != 0)
                         goto Exit;
                     if (s->dst_end - s->dst >= required_space) {
@@ -6161,6 +6186,21 @@ quicly_error_t quicly_send(quicly_conn_t *conn, quicly_address_t *dest, quicly_a
         goto Exit;
     }
 
+    /* Replace the local CIDs if the key used for encrypting them has changed. Doing so only when something is to be sent avoids
+     * waking up connections just for the replacement. */
+    if (conn->initial == NULL && conn->handshake == NULL) {
+        int exhausted;
+        if (quicly_local_cid_rotate(&conn->super.local.cid_set, &exhausted)) {
+            ++conn->super.stats.num_local_cid_rotations;
+            QUICLY_PROBE(LOCAL_CID_ROTATE, conn, conn->stash.now, conn->super.local.cid_set.retire_prior_to);
+            QUICLY_LOG_CONN(local_cid_rotate, conn,
+                            { PTLS_LOG_ELEMENT_NUMBER(retire_prior_to, conn->super.local.cid_set.retire_prior_to); });
+            conn->egress.pending_flows |= QUICLY_PENDING_FLOW_OTHERS_BIT;
+        } else if (exhausted) {
+            conn->super.stats.num_local_cid_exhaustion = 1;
+        }
+    }
+
     /* try emitting one probe packet on one of the backup paths, or ... (note: API of `quicly_send` allows us to send packets on no
      * more than one path at a time) */
     if (conn->egress.send_probe_at <= conn->stash.now) {
@@ -6290,6 +6330,9 @@ size_t quicly_send_stateless_reset(quicly_context_t *ctx, const void *src_cid, v
 quicly_error_t quicly_send_resumption_token(quicly_conn_t *conn)
 {
     assert(!quicly_is_client(conn));
+
+    if (conn->super.ctx->generate_resumption_token == NULL)
+        return 0;
 
     if (conn->super.state <= QUICLY_STATE_CONNECTED) {
         ++conn->egress.new_token.generation;
@@ -6755,8 +6798,8 @@ static quicly_error_t handle_ack_frame(quicly_conn_t *conn, struct st_quicly_han
     QUICLY_LOG_CONN(ack_delay_received, conn, { PTLS_LOG_ELEMENT_NUMBER(ack_delay, frame.ack_delay); });
 
     if (largest_newly_acked.pn != UINT64_MAX)
-        quicly_ratemeter_on_ack(&conn->egress.ratemeter, conn->stash.now, conn->super.stats.num_bytes.ack_received,
-                                largest_newly_acked.pn);
+        quicly_ratemeter_on_ack(&conn->egress.ratemeter, conn->stash.now_double, conn->super.stats.num_bytes.ack_received,
+                                largest_newly_acked.pn, conn->egress.packet_number);
 
     /* ECN feedback is processed before the loss detection engine updates the largest acknowledged, and before OnPacketAckedCC, as
      * L4S feeds it to the marking estimator. */
@@ -7303,7 +7346,10 @@ static quicly_error_t handle_new_connection_id_frame(quicly_conn_t *conn, struct
     quicly_new_connection_id_frame_t frame;
     quicly_error_t ret;
 
-    /* TODO: return error when using zero-length CID */
+    /* An endpoint that is sending packets with a zero-length Destination Connection ID MUST treat receipt of a NEW_CONNECTION_ID
+     * frame as a connection error of type PROTOCOL_VIOLATION. (19.15) */
+    if (conn->super.remote.cid_set.cids[0].cid.len == 0)
+        return QUICLY_TRANSPORT_ERROR_PROTOCOL_VIOLATION;
 
     if ((ret = quicly_decode_new_connection_id_frame(&state->src, state->end, &frame)) != 0)
         return ret;
@@ -7333,7 +7379,7 @@ static quicly_error_t handle_new_connection_id_frame(quicly_conn_t *conn, struct
 
 static quicly_error_t handle_retire_connection_id_frame(quicly_conn_t *conn, struct st_quicly_handle_payload_state_t *state)
 {
-    int has_pending;
+    int has_pending, exhausted;
     quicly_retire_connection_id_frame_t frame;
     quicly_error_t ret;
 
@@ -7349,8 +7395,10 @@ static quicly_error_t handle_retire_connection_id_frame(quicly_conn_t *conn, str
         return QUICLY_TRANSPORT_ERROR_PROTOCOL_VIOLATION;
     }
 
-    if ((ret = quicly_local_cid_retire(&conn->super.local.cid_set, frame.sequence, &has_pending)) != 0)
+    if ((ret = quicly_local_cid_retire(&conn->super.local.cid_set, frame.sequence, &has_pending, &exhausted)) != 0)
         return ret;
+    if (exhausted)
+        conn->super.stats.num_local_cid_exhaustion = 1;
     if (has_pending)
         conn->egress.pending_flows |= QUICLY_PENDING_FLOW_OTHERS_BIT;
 
@@ -7395,6 +7443,8 @@ static quicly_error_t handle_datagram_frame(quicly_conn_t *conn, struct st_quicl
 
     /* handle the frame. Applications might call quicly_close or other functions that modify the connection state. */
     conn->super.ctx->receive_datagram_frame->cb(conn->super.ctx->receive_datagram_frame, conn, frame.payload);
+    if (conn->super.state >= QUICLY_STATE_CLOSING)
+        return QUICLY_ERROR_IS_CLOSING;
 
     return 0;
 }
