@@ -1461,8 +1461,9 @@ int quicly_encode_transport_parameter_list(ptls_buffer_t *buf, const quicly_tran
                                            const quicly_cid_t *retry_scid, const void *stateless_reset_token, size_t expand_by);
 /**
  * Decodes the Transport Parameters.
- * For the four optional output parameters (`original_dcid`, `initial_scid`, `retry_scid`, `stateless_reset_token`), this function
- * returns an error if NULL were supplied as the arguments and the corresponding Transport Parameters were received.
+ * For the four optional output parameters (`original_dcid`, `initial_scid`, `retry_scid`, `stateless_reset_token`), the caller MUST
+ * supply non-NULL arguments for, and only for, the Transport Parameters the peer is permitted to send; this function returns an
+ * error if NULL were supplied as the arguments and the corresponding Transport Parameters were received.
  * If corresponding Transport Parameters were not found for any of the non-null connection ID slots, an error is returned.
  * Stateless reset is an optional feature of QUIC, and therefore no error is returned when the vector for storing the token is
  * provided and the corresponding Transport Parameter is missing. In that case, the provided vector remains unmodified. The caller

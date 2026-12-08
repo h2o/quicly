@@ -2770,9 +2770,17 @@ quicly_error_t quicly_decode_transport_parameter_list(quicly_transport_parameter
                     ret = QUICLY_TRANSPORT_ERROR_TRANSPORT_PARAMETER;
                     goto Exit;
                 }
+                if (params->max_streams_bidi > (uint64_t)1 << 60) { /* RFC 9000 section 4.6 */
+                    ret = QUICLY_TRANSPORT_ERROR_TRANSPORT_PARAMETER;
+                    goto Exit;
+                }
             });
             DECODE_TP(QUICLY_TRANSPORT_PARAMETER_ID_INITIAL_MAX_STREAMS_UNI, {
                 if ((params->max_streams_uni = ptls_decode_quicint(&src, end)) == UINT64_MAX) {
+                    ret = QUICLY_TRANSPORT_ERROR_TRANSPORT_PARAMETER;
+                    goto Exit;
+                }
+                if (params->max_streams_uni > (uint64_t)1 << 60) { /* RFC 9000 section 4.6 */
                     ret = QUICLY_TRANSPORT_ERROR_TRANSPORT_PARAMETER;
                     goto Exit;
                 }
@@ -2830,6 +2838,14 @@ quicly_error_t quicly_decode_transport_parameter_list(quicly_transport_parameter
                 if (v > UINT16_MAX)
                     v = UINT16_MAX;
                 params->max_datagram_frame_size = (uint16_t)v;
+            });
+            DECODE_TP(QUICLY_TRANSPORT_PARAMETER_ID_PREFERRED_ADDRESS, {
+                /* server-only; `stateless_reset_token` is NULL when decoding the Transport Parameters of a client */
+                if (stateless_reset_token == NULL) {
+                    ret = QUICLY_TRANSPORT_ERROR_TRANSPORT_PARAMETER;
+                    goto Exit;
+                }
+                src = end;
             });
             /* skip unknown extension */
             if (tp_index >= 0)
@@ -6861,7 +6877,7 @@ static quicly_error_t handle_max_stream_data_frame(quicly_conn_t *conn, struct s
     });
 
     if (!quicly_stream_has_send_side(quicly_is_client(conn), frame.stream_id))
-        return QUICLY_TRANSPORT_ERROR_FRAME_ENCODING;
+        return QUICLY_TRANSPORT_ERROR_STREAM_STATE;
 
     if ((ret = quicly_get_or_open_stream(conn, frame.stream_id, &stream)) != 0 || stream == NULL)
         return ret;
@@ -6910,7 +6926,7 @@ static quicly_error_t handle_stream_data_blocked_frame(quicly_conn_t *conn, stru
     });
 
     if (!quicly_stream_has_receive_side(quicly_is_client(conn), frame.stream_id))
-        return QUICLY_TRANSPORT_ERROR_FRAME_ENCODING;
+        return QUICLY_TRANSPORT_ERROR_STREAM_STATE;
 
     if ((ret = quicly_get_or_open_stream(conn, frame.stream_id, &stream)) != 0 || stream == NULL)
         return ret;
