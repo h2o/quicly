@@ -1345,6 +1345,119 @@ static void test_set_cc(void)
     ok(strcmp(stats.cc.type->name, "reno") == 0);
 }
 
+/* stub controllers with a fixed cwnd, recording what quicly calls */
+static size_t stub_num_disposed;
+/* 1 if the last cc_on_acked had bbr_params, 0 if not, -1 if not called since reset */
+static int stub_ack_had_params;
+static uint32_t stub_sent[8];
+static size_t stub_num_sent;
+static uint32_t stub_acked_bytes;
+static quicly_cc_bbr_ack_params_t stub_ack_params;
+static quicly_cc_bbr_loss_params_t stub_loss_params;
+static quicly_cc_t *stub_live_cc;
+static int stub_disposed_live_cc;
+
+static void stub_on_acked(quicly_cc_t *cc, const quicly_loss_t *loss, uint32_t bytes, uint64_t largest_acked, uint32_t inflight,
+                          int cc_limited, uint64_t next_pn, double now, uint32_t max_udp_payload_size,
+                          const quicly_cc_ecn_counts_t *l4s, const quicly_cc_bbr_ack_params_t *bbr_params)
+{
+    stub_ack_had_params = bbr_params != NULL;
+    if (bytes == 0)
+        return;
+    stub_acked_bytes = bytes;
+    stub_ack_params = *bbr_params;
+}
+
+static void stub_on_lost(quicly_cc_t *cc, const quicly_loss_t *loss, uint32_t bytes, uint64_t lost_pn, uint64_t next_pn, double now,
+                         uint32_t max_udp_payload_size, const quicly_cc_bbr_loss_params_t *bbr_params)
+{
+    if (bbr_params != NULL)
+        stub_loss_params = *bbr_params;
+}
+
+static void stub_on_sent(quicly_cc_t *cc, const quicly_loss_t *loss, uint32_t bytes, uint64_t next_pn, double now, int app_limited)
+{
+    if (stub_num_sent < PTLS_ELEMENTSOF(stub_sent))
+        stub_sent[stub_num_sent++] = bytes;
+}
+
+static void stub_dispose(quicly_cc_t *cc)
+{
+    ++stub_num_disposed;
+    stub_disposed_live_cc = cc == stub_live_cc;
+}
+
+static int stub_switch_a(quicly_cc_t *cc);
+static int stub_switch_b(quicly_cc_t *cc);
+static int stub_switch_acks(quicly_cc_t *cc);
+
+static int stub_refuse_switch(quicly_cc_t *cc)
+{
+    return 0;
+}
+
+#define STUB_CC_TYPE(name_, switch_, ...)                                                                                          \
+    {.name = name_,                                                                                                                \
+     .cc_init = &quicly_cc_reno_init,                                                                                              \
+     .cc_on_acked = stub_on_acked,                                                                                                 \
+     .cc_on_lost = stub_on_lost,                                                                                                   \
+     .cc_on_sent = stub_on_sent,                                                                                                   \
+     .cc_switch = switch_,                                                                                                         \
+     __VA_ARGS__}
+static quicly_cc_type_t stub_type_a = STUB_CC_TYPE("stub-a", stub_switch_a, .cc_dispose = stub_dispose);
+static quicly_cc_type_t stub_type_b = STUB_CC_TYPE("stub-b", stub_switch_b, .cc_dispose = stub_dispose);
+static quicly_cc_type_t stub_type_refusing = STUB_CC_TYPE("stub-refusing", stub_refuse_switch);
+static quicly_cc_type_t stub_type_acks = STUB_CC_TYPE("stub-acks", stub_switch_acks);
+#undef STUB_CC_TYPE
+
+static int stub_switch_a(quicly_cc_t *cc)
+{
+    cc->type = &stub_type_a;
+    return 1;
+}
+
+static int stub_switch_b(quicly_cc_t *cc)
+{
+    cc->type = &stub_type_b;
+    return 1;
+}
+
+static int stub_switch_acks(quicly_cc_t *cc)
+{
+    cc->type = &stub_type_acks;
+    return 1;
+}
+
+static void test_set_cc_dispose(void)
+{
+    quicly_conn_t *conn;
+    ok(quicly_connect(&conn, &quic_ctx, "example.com", &fake_address.sa, NULL, new_master_id(), ptls_iovec_init(NULL, 0), NULL,
+                      NULL, NULL) == 0);
+    stub_num_disposed = 0;
+    stub_live_cc = &conn->egress.cc;
+
+    ok(quicly_set_cc(conn, &stub_type_a));
+    ok(stub_num_disposed == 0);
+
+    /* the old state is the live state, so it must not be freed */
+    ok(quicly_set_cc(conn, &stub_type_a));
+    ok(stub_num_disposed == 0);
+    ok(conn->egress.cc.type == &stub_type_a);
+
+    ok(!quicly_set_cc(conn, &stub_type_refusing));
+    ok(stub_num_disposed == 0);
+    ok(conn->egress.cc.type == &stub_type_a);
+
+    /* the copy of the old state is disposed of, not the live one */
+    ok(quicly_set_cc(conn, &stub_type_b));
+    ok(stub_num_disposed == 1);
+    ok(!stub_disposed_live_cc);
+    ok(conn->egress.cc.type == &stub_type_b);
+
+    quicly_free(conn);
+    ok(stub_num_disposed == 2);
+}
+
 static void test_cc_accel_context(void)
 {
     quicly_init_cc_t *const policies[] = {&quicly_cc_cubic_init, &quicly_cc_cuback_init};
@@ -1726,6 +1839,196 @@ static void test_cc_limited_drain_and_resume(void)
     quicly_free(client);
     quicly_free(server);
     quic_ctx.egress[0].cc.init_cc = saved_init_cc;
+}
+
+/* has `conn` send an ACK-only packet, acknowledging what it has received */
+static void send_ack_only(quicly_conn_t *conn, quicly_conn_t *peer)
+{
+    conn->application->super.unacked_count = 1;
+    conn->egress.send_ack_at = 0;
+    ok(transmit(conn, peer) == 1);
+}
+
+/* sends four packets of stream data, withholding the first, which three ACKs will declare lost */
+static void send_first_withheld(quicly_conn_t *conn, quicly_conn_t *peer, struct iovec *first, uint8_t *firstbuf)
+{
+    quicly_stream_t *stream;
+    ok(quicly_open_stream(conn, &stream, 0) == 0);
+    quicly_address_t dest;
+    quicly_address_t src;
+    size_t num_datagrams = 1;
+    ok(quicly_streambuf_egress_write(stream, "a", 1) == 0);
+    ok(quicly_send(conn, &dest, &src, first, &num_datagrams, firstbuf, quic_ctx.transport_params.max_udp_payload_size) == 0);
+    ok(num_datagrams == 1);
+    for (int i = 0; i != 3; ++i) {
+        ok(quicly_streambuf_egress_write(stream, "b", 1) == 0);
+        ok(transmit(conn, peer) == 1);
+    }
+}
+
+/* bbr_params carries the send-time state of the newest packet an ACK newly acknowledges, even an ACK-only one, and is NULL when
+ * the ACK newly acknowledges no packet: a duplicate ACK, or a late ACK of a packet already declared lost */
+static void test_ack_params_presence(void)
+{
+    quicly_conn_t *client;
+    quicly_conn_t *server;
+    test_setup_connected_peers(&client, &server);
+    ok(quicly_set_cc(client, &stub_type_acks));
+
+    /* an ACK newly acknowledging only the client's ACK-only packet */
+    send_ack_only(client, server);
+    stub_ack_had_params = -1;
+    send_ack_only(server, client);
+    ok(stub_ack_had_params == 1);
+
+    /* the same ACK again */
+    stub_ack_had_params = -1;
+    send_ack_only(server, client);
+    ok(stub_ack_had_params == 0);
+
+    /* an ACK newly acknowledging only a packet already declared lost */
+    struct iovec lost;
+    uint8_t lostbuf[quic_ctx.transport_params.max_udp_payload_size];
+    send_first_withheld(client, server, &lost, lostbuf);
+    send_ack_only(server, client);
+    ok(client->super.stats.num_packets.lost == 1);
+    quicly_decoded_packet_t decoded;
+    ok(decode_packets(&decoded, &lost, 1) == 1);
+    ok(quicly_receive(server, NULL, &fake_address.sa, &decoded) == 0);
+    stub_ack_had_params = -1;
+    send_ack_only(server, client);
+    ok(client->super.stats.num_packets.late_acked == 1);
+    ok(stub_ack_had_params == 0);
+
+    quicly_free(client);
+    quicly_free(server);
+}
+
+static void test_cc_send_time_inputs(void)
+{
+    quicly_conn_t *client;
+    quicly_conn_t *server;
+    test_setup_connected_peers(&client, &server);
+    ok(quicly_set_cc(client, &stub_type_acks));
+    ok(client->egress.loss.sentmap.bytes_in_flight == 0);
+    /* the packets keep the low 32 bits of these totals, which wrap before the ACK */
+    client->egress.delivery.delivered = UINT32_MAX - 10;
+    client->egress.delivery.lost = UINT32_MAX - 20;
+    stub_num_sent = 0;
+
+    struct iovec lost;
+    uint8_t lostbuf[quic_ctx.transport_params.max_udp_payload_size];
+    send_first_withheld(client, server, &lost, lostbuf);
+    ok(stub_num_sent == 4);
+    uint32_t a = stub_sent[0];
+    uint32_t b = stub_sent[1];
+    uint32_t c = stub_sent[2];
+    uint32_t d = stub_sent[3];
+    ok(a > 20 && b + c + d > 10);
+
+    /* the controller hears of the ACK of b, c and d, then of a, which that ACK declares lost */
+    send_ack_only(server, client);
+    ok(client->super.stats.num_packets.lost == 1);
+    ok(stub_acked_bytes == b + c + d);
+    ok(stub_ack_params.delivered_since_sent == b + c + d);
+    ok(stub_ack_params.lost_since_sent == 0);
+    ok(stub_ack_params.inflight_prior == a + b + c);
+    ok(stub_loss_params.delivered_since_sent == b + c + d);
+    ok(stub_loss_params.lost_since_sent == a);
+    ok(stub_loss_params.inflight_prior == 0);
+
+    quicly_free(client);
+    quicly_free(server);
+}
+
+/* bytes acked while each packet in test_delivery_rate is in flight; the cases vary only the times */
+#define DELIVERED_SINCE_SENT 50000
+
+/* sample_delivery_rate for a packet sent at `sent_at` and acked at `now` with DELIVERED_SINCE_SENT
+ * bytes acked meanwhile, sent when the latest ack had come at `ack_prior` for a packet sent at
+ * `sent_prior` (ms) */
+static uint64_t delivery_rate_at(quicly_conn_t *conn, double sent_at, double now, double ack_prior, double sent_prior)
+{
+    quicly_sent_packet_t sent = {.sent_at = sent_at,
+                                 .delivered_prior = (uint32_t)conn->egress.delivery.delivered - DELIVERED_SINCE_SENT,
+                                 .delivered_time_prior_us = delivery_time_us(ack_prior),
+                                 .delivered_sent_time_prior_us = delivery_time_us(sent_prior)};
+    conn->stash.now_double = now;
+    return sample_delivery_rate(conn, &sent);
+}
+
+static void test_delivery_rate(void)
+{
+    quicly_conn_t *conn;
+    ok(quicly_connect(&conn, &quic_ctx, "example.com", &fake_address.sa, NULL, new_master_id(), ptls_iovec_init(NULL, 0), NULL,
+                      NULL, NULL) == 0);
+    conn->egress.loss.rtt.minimum = 10;
+    conn->egress.delivery.delivered = 1000000;
+    conn->egress.delivery.delivered_sent_time_us = 0;
+
+    /* the acks spread over 30 ms, the sends over 15 ms: the ack interval governs */
+    ok(delivery_rate_at(conn, 1000, 1020, 990, 985) == DELIVERED_SINCE_SENT * 1000 / 30);
+    ok(conn->egress.delivery.delivered_sent_time_us == 1000000);
+    ok(conn->egress.delivery.delivered_time_us == 1020000);
+
+    /* the sends spread over 40 ms: the send interval governs */
+    ok(delivery_rate_at(conn, 1010, 1020, 990, 970) == DELIVERED_SINCE_SENT * 1000 / 40);
+
+    /* an interval under the 10 ms min RTT gives no sample, but moves the references on; the ack
+     * interval is at least the packet's own round trip, so only inconsistent times get here */
+    ok(delivery_rate_at(conn, 1030, 1035, 1028, 1027) == 0);
+    ok(conn->egress.delivery.delivered_sent_time_us == 1030000);
+    ok(conn->egress.delivery.delivered_time_us == 1035000);
+
+    /* a packet sent before the last sampled one, acked late, gives no sample */
+    ok(delivery_rate_at(conn, 1025, 1060, 990, 970) == 0);
+    ok(conn->egress.delivery.delivered_sent_time_us == 1030000);
+    ok(conn->egress.delivery.delivered_time_us == 1060000);
+
+    /* an ack-clocked packet, sent as an ack arrived, whose round trip set the 0.127 ms min RTT: the
+     * interval equals the min RTT, but cut to whole microseconds it comes out at 126 us, under the
+     * float threshold of 127.000004 */
+    conn->egress.loss.rtt.minimum = 0.127f;
+    double clocked = 2000.003;
+    uint32_t interval = delivery_time_us(clocked + 0.127) - delivery_time_us(clocked);
+    ok(interval == 126);
+    ok(delivery_rate_at(conn, clocked, clocked + 0.127, clocked, clocked - 0.1) == DELIVERED_SINCE_SENT * 1000000ull / interval);
+
+    /* the microsecond times wrap at 2^32 us (4294967.296 ms) just before the packet is sent */
+    double sent_at = 4294968.25;
+    conn->egress.delivery.delivered_sent_time_us = delivery_time_us(sent_at - 15);
+    ok(delivery_rate_at(conn, sent_at, sent_at + 29, sent_at - 1, sent_at - 5) == DELIVERED_SINCE_SENT * 1000 / 30);
+    ok(conn->egress.delivery.delivered_sent_time_us == 954);
+    ok(conn->egress.delivery.delivered_time_us == 29954);
+
+    quicly_free(conn);
+}
+
+#undef DELIVERED_SINCE_SENT
+
+static void test_delivery_rate_after_idle(void)
+{
+    quicly_conn_t *client;
+    quicly_conn_t *server;
+    test_setup_connected_peers(&client, &server);
+    ok(quicly_set_cc(client, &stub_type_acks));
+    ok(client->egress.loss.sentmap.bytes_in_flight == 0);
+    stub_num_sent = 0;
+
+    /* after a second with nothing in flight, the rate covers the send to the ack, not the idle time */
+    quic_now += 1000;
+    quicly_stream_t *stream;
+    ok(quicly_open_stream(client, &stream, 0) == 0);
+    ok(quicly_streambuf_egress_write(stream, "a", 1) == 0);
+    ok(transmit(client, server) == 1);
+    ok(stub_num_sent == 1);
+    quic_now += 20;
+    send_ack_only(server, client);
+    ok(stub_acked_bytes == stub_sent[0]);
+    ok(stub_ack_params.bandwidth_estimate == (uint64_t)stub_sent[0] * 1000 / 20);
+
+    quicly_free(client);
+    quicly_free(server);
 }
 
 static void test_setup_send_context(quicly_conn_t *conn, quicly_send_context_t *s, struct iovec *datagram, void *buf,
@@ -3821,6 +4124,11 @@ int main(int argc, char **argv)
     subtest("test-nondecryptable-initial", test_nondecryptable_initial);
     subtest("set_cc", test_set_cc);
     subtest("egress-selection", test_egress_selection);
+    subtest("set_cc_dispose", test_set_cc_dispose);
+    subtest("ack_params_presence", test_ack_params_presence);
+    subtest("cc_send_time_inputs", test_cc_send_time_inputs);
+    subtest("delivery_rate", test_delivery_rate);
+    subtest("delivery_rate_after_idle", test_delivery_rate_after_idle);
     subtest("cc-accel-context", test_cc_accel_context);
     subtest("ecn-index-from-bits", test_ecn_index_from_bits);
     subtest("l4s-context", test_l4s_context);

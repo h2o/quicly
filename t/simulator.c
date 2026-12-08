@@ -51,7 +51,16 @@ static void sim_random_bytes(void *dst, size_t len)
             uint8_t iv[PTLS_AES_IV_SIZE];
         } seed;
 
-        ptls_openssl_random_bytes(&seed, sizeof(seed));
+        /* QUICLY_SIM_SEED makes a run reproducible; unset, the seed is random as before. */
+        const char *seed_env = getenv("QUICLY_SIM_SEED");
+        if (seed_env != NULL && *seed_env != '\0') {
+            uint64_t v = strtoull(seed_env, NULL, 10);
+            memset(&seed, 0, sizeof(seed));
+            memcpy(seed.key, &v, sizeof(v));
+            memcpy(seed.iv, &v, sizeof(v));
+        } else {
+            ptls_openssl_random_bytes(&seed, sizeof(seed));
+        }
         prng.cipher = ptls_cipher_new(&ptls_openssl_aes128ctr, 1, seed.key);
         assert(prng.cipher != NULL);
         ptls_cipher_init(prng.cipher, seed.iv);
@@ -1380,7 +1389,8 @@ int main(int argc, char **argv)
         EVP_PKEY_free(pkey);
     }
     ptls_get_time_t tls_now = {tls_now_cb};
-    ptls_context_t tlsctx = {.random_bytes = ptls_openssl_random_bytes,
+    /* TLS draws from the sim PRNG so that QUICLY_SIM_SEED also pins CIDs, tokens and PN skipping. */
+    ptls_context_t tlsctx = {.random_bytes = sim_random_bytes,
                              .get_time = &tls_now,
                              .key_exchanges = ptls_openssl_key_exchanges,
                              .cipher_suites = ptls_openssl_cipher_suites,

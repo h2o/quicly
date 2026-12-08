@@ -45,13 +45,13 @@ static void test_jumpstart_pattern(quicly_init_cc_t *init, const struct test_jum
     for (const struct test_jumpstart_action *action = actions; action->action != TEST_JUMPSTART_ACTION_END; ++action) {
         switch (action->action) {
         case TEST_JUMPSTART_ACTION_SEND:
-            cc.type->cc_on_sent(&cc, &loss, action->packets * mtu, action->now);
-            packets_inflight += action->packets;
             next_pn += action->packets;
+            cc.type->cc_on_sent(&cc, &loss, action->packets * mtu, next_pn, action->now, 0);
+            packets_inflight += action->packets;
             break;
         case TEST_JUMPSTART_ACTION_ACKED:
             cc.type->cc_on_acked(&cc, &loss, action->packets * mtu, packets_acked + action->packets - 1, packets_inflight * mtu, 1,
-                                 next_pn, action->now, mtu, NULL);
+                                 next_pn, action->now, mtu, NULL, NULL);
             packets_inflight -= action->packets;
             packets_acked += action->packets;
             ++ackcnt;
@@ -62,7 +62,8 @@ static void test_jumpstart_pattern(quicly_init_cc_t *init, const struct test_jum
             }
             break;
         case TEST_JUMPSTART_ACTION_LOST:
-            cc.type->cc_on_lost(&cc, &loss, action->packets * mtu, packets_acked + action->packets - 1, next_pn, action->now, mtu);
+            cc.type->cc_on_lost(&cc, &loss, action->packets * mtu, packets_acked + action->packets - 1, next_pn, action->now, mtu,
+                                NULL);
             packets_inflight -= action->packets;
             packets_acked += action->packets;
             ok(!quicly_cc_in_jumpstart(&cc));
