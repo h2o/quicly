@@ -2820,8 +2820,7 @@ quicly_error_t quicly_decode_transport_parameter_list(quicly_transport_parameter
                 params->max_datagram_frame_size = (uint16_t)v;
             });
             DECODE_TP(QUICLY_TRANSPORT_PARAMETER_ID_PREFERRED_ADDRESS, {
-                /* only a server sends it; a client MUST NOT, and a server that receives it closes with TRANSPORT_PARAMETER_ERROR
-                 * (RFC 9000 section 18.2). The decoder of a server's parameters is the one that has a reset token to decode. */
+                /* server-only; `stateless_reset_token` is NULL when decoding the Transport Parameters of a client */
                 if (stateless_reset_token == NULL) {
                     ret = QUICLY_TRANSPORT_ERROR_TRANSPORT_PARAMETER;
                     goto Exit;
