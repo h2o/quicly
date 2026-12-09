@@ -1710,7 +1710,8 @@ static void test_cc_limited_drain_and_resume(void)
     ok(client->egress.loss.sentmap.bytes_in_flight == 0);
     ok(stats.cc.cwnd > before.cc.cwnd);
 
-    /* Resume with enough data to grow CWND if it were incorrectly still CC-limited, but too little to fill the window. */
+    /* Resume with enough data to grow CWND beyond twice the largest flight if it were incorrectly still CC-limited, but too little
+     * to fill the window. */
     uint32_t cwnd = stats.cc.cwnd;
     ok(quicly_streambuf_egress_write(stream, zeros, 2 * mtu) == 0);
     ok(transmit(client, server) > 0);
@@ -1720,7 +1721,7 @@ static void test_cc_limited_drain_and_resume(void)
     ok(transmit(server, client) == 1);
     quicly_get_stats(client, &stats);
     ok(client->egress.loss.sentmap.bytes_in_flight == 0);
-    ok(stats.cc.cwnd == cwnd);
+    ok(stats.cc.cwnd < 2 * client->egress.cc.max_inflight + mtu);
     ok(stats.num_packets.lost == 0);
 
     quicly_free(client);
@@ -1743,6 +1744,66 @@ static void test_setup_send_context(quicly_conn_t *conn, quicly_send_context_t *
     };
     lock_now(conn, 0);
     setup_send_space(conn, QUICLY_EPOCH_1RTT, s);
+}
+
+/**
+ * sends `bytes` of stream data from `client` and has `server` acknowledge it, returning the bytes that were in flight
+ */
+static uint64_t send_burst_and_ack(quicly_conn_t *client, quicly_conn_t *server, quicly_stream_t *stream, size_t bytes)
+{
+    static const uint8_t zeros[65536] = {0};
+    assert(bytes <= sizeof(zeros));
+
+    ok(quicly_streambuf_egress_write(stream, zeros, bytes) == 0);
+    ok(transmit(client, server) > 0);
+    uint64_t inflight = client->egress.loss.sentmap.bytes_in_flight;
+    quic_now += QUICLY_DELAYED_ACK_TIMEOUT;
+    ok(transmit(server, client) > 0);
+    ok(client->egress.loss.sentmap.bytes_in_flight == 0);
+
+    return inflight;
+}
+
+/**
+ * With respect_app_limited, the ACKs of an app-limited flight grow CWND during slow start up to twice the flight, but not in
+ * congestion avoidance.
+ */
+static void test_slow_start_app_limited_growth(void)
+{
+    quicly_init_cc_t *saved_init_cc = quic_ctx.egress[0].cc.init_cc;
+    int saved_respect_app_limited = quic_ctx.egress[0].respect_app_limited;
+    quic_ctx.egress[0].cc.init_cc = &quicly_cc_reno_init;
+    quic_ctx.egress[0].respect_app_limited = 1;
+
+    quicly_conn_t *client, *server;
+    test_setup_connected_peers(&client, &server);
+    quicly_stream_t *stream;
+    ok(quicly_open_stream(client, &stream, 0) == 0);
+    uint32_t mtu = client->egress.max_udp_payload_size, cwnd = client->egress.cc.cwnd;
+    uint64_t inflight;
+    ok(cwnd < client->egress.cc.ssthresh);
+
+    /* in slow start, a flight below half of CWND does not grow it */
+    inflight = send_burst_and_ack(client, server, stream, cwnd / 2 - 2 * mtu);
+    ok(inflight < cwnd / 2);
+    ok(client->egress.cc.cwnd == cwnd);
+
+    /* in slow start, a flight above half of CWND grows it to twice the flight, rather than by the bytes acked */
+    inflight = send_burst_and_ack(client, server, stream, cwnd * 3 / 5);
+    ok(cwnd / 2 < inflight && cwnd + inflight > 2 * inflight + mtu);
+    ok(2 * inflight - mtu < client->egress.cc.cwnd && client->egress.cc.cwnd < 2 * inflight + mtu);
+
+    /* in congestion avoidance, a flight that does not fill CWND does not grow it */
+    cwnd = client->egress.cc.cwnd;
+    client->egress.cc.ssthresh = cwnd;
+    inflight = send_burst_and_ack(client, server, stream, cwnd * 3 / 4);
+    ok(cwnd / 2 <= inflight && inflight < cwnd);
+    ok(client->egress.cc.cwnd == cwnd);
+
+    quicly_free(client);
+    quicly_free(server);
+    quic_ctx.egress[0].respect_app_limited = saved_respect_app_limited;
+    quic_ctx.egress[0].cc.init_cc = saved_init_cc;
 }
 
 /**
@@ -3829,6 +3890,7 @@ int main(int argc, char **argv)
     subtest("resume-sendrate", test_resume_sendrate);
     subtest("jumpstart-cwnd", test_jumpstart_cwnd);
     subtest("jumpstart", test_jumpstart);
+    subtest("slow-start-app-limited-growth", test_slow_start_app_limited_growth);
     subtest("ack-for-unsent-pn", test_ack_for_unsent_pn);
     subtest("datagram-frame-amplification-limit", test_datagram_frame_amplification_limit);
     subtest("datagram-frame-max-size", test_datagram_frame_max_size);
