@@ -364,14 +364,6 @@ typedef struct st_quicly_path_space_t {
     quicly_path_recovery_t *recovery;
 } quicly_path_space_t;
 
-/* pending PATH_ABANDON state retained after path space teardown (at most one per path_id) */
-struct st_quicly_retired_path_abandon_t {
-    struct st_quicly_retired_path_abandon_t *next;
-    uint64_t error_code;
-    uint32_t path_id;
-    quicly_sender_state_t sender;
-};
-
 struct st_quicly_delayed_packet_t {
     struct st_quicly_delayed_packet_t *next;
     double at;
@@ -387,7 +379,6 @@ struct st_quicly_conn_t {
     quicly_path_recovery_t path_recovery_0;
     quicly_path_space_t *path_spaces[QUICLY_MAX_PATH_SPACES];
     quicly_ranges_t abandoned_paths;
-    struct st_quicly_retired_path_abandon_t *retired_path_abandon;
     quicly_address_t peer_handshake_address;
     quicly_address_t local_handshake_address;
     quicly_local_cid_alloc_t cid_tag_alloc;
@@ -770,26 +761,6 @@ static uint64_t skip_abandoned_path_ids(const quicly_conn_t *conn, uint64_t path
     return path_id;
 }
 
-static quicly_error_t enqueue_retired_path_abandon(quicly_conn_t *conn, uint32_t path_id, uint64_t error_code,
-                                                   quicly_sender_state_t sender)
-{
-    for (struct st_quicly_retired_path_abandon_t *p = conn->retired_path_abandon; p != NULL; p = p->next) {
-        if (p->path_id == path_id)
-            return 0;
-    }
-    struct st_quicly_retired_path_abandon_t *pending = malloc(sizeof(*pending));
-    if (pending == NULL)
-        return PTLS_ERROR_NO_MEMORY;
-    *pending = (struct st_quicly_retired_path_abandon_t){
-        .next = conn->retired_path_abandon,
-        .error_code = error_code,
-        .path_id = path_id,
-        .sender = sender,
-    };
-    conn->retired_path_abandon = pending;
-    return 0;
-}
-
 static inline int local_multipath_enabled(const quicly_transport_parameters_t *params)
 {
     return params->enable_multipath || params->initial_max_path_id != 0;
@@ -805,21 +776,6 @@ static inline int multipath_is_ready(quicly_conn_t *conn)
 {
     return quicly_is_multipath(conn) && conn->application != NULL && conn->application->one_rtt_writable &&
            conn->application->cipher.ingress.aead[0] != NULL && ptls_handshake_is_complete(conn->crypto.tls);
-}
-
-static quicly_error_t reject_path_for_resource_limit(quicly_conn_t *conn, uint32_t path_id)
-{
-    quicly_error_t ret = mark_path_id_abandoned(conn, path_id);
-    if (ret != 0)
-        return ret;
-    if ((ret = enqueue_retired_path_abandon(conn, path_id, QUICLY_PATH_ABANDON_ERROR_RESOURCE_LIMIT, QUICLY_SENDER_STATE_SEND)) !=
-        0) {
-        quicly_ranges_subtract(&conn->abandoned_paths, path_id, (uint64_t)path_id + 1);
-        return ret;
-    }
-    if (path_id <= conn->super.remote.max_path_id && multipath_is_ready(conn))
-        conn->egress.pending_flows |= QUICLY_PENDING_FLOW_OTHERS_BIT;
-    return 0;
 }
 
 #if QUICLY_USE_TRACER
@@ -2691,7 +2647,24 @@ static quicly_error_t provision_multipath_cids(quicly_conn_t *conn)
 
 static void replenish_local_max_path_id(quicly_conn_t *conn)
 {
-    if (conn->super.local.max_path_id > 0 && conn->super.local.max_path_id < QUICLY_MAX_MP_PATH_ID) {
+    if (conn->super.local.max_path_id == 0 || conn->super.local.max_path_id >= QUICLY_MAX_MP_PATH_ID)
+        return;
+    uint64_t abandoned_sec = 0;
+    for (size_t i = 0; i < conn->abandoned_paths.num_ranges; ++i) {
+        uint64_t s = conn->abandoned_paths.ranges[i].start < 1 ? 1 : conn->abandoned_paths.ranges[i].start;
+        uint64_t e = conn->abandoned_paths.ranges[i].end > (uint64_t)conn->super.local.max_path_id + 1
+                         ? (uint64_t)conn->super.local.max_path_id + 1
+                         : conn->abandoned_paths.ranges[i].end;
+        if (s < e)
+            abandoned_sec += e - s;
+    }
+    uint64_t committed = conn->super.local.max_path_id - abandoned_sec;
+    for (size_t i = 1; i < PTLS_ELEMENTSOF(conn->path_spaces); ++i) {
+        quicly_path_space_t *ps = conn->path_spaces[i];
+        if (ps != NULL && (ps->path_id > conn->super.local.max_path_id || path_id_is_abandoned(conn, ps->path_id)))
+            ++committed;
+    }
+    if (committed < QUICLY_MAX_PATH_SPACES - 1) {
         conn->super.local.max_path_id++;
         conn->egress.max_path_id = QUICLY_SENDER_STATE_SEND;
         if (multipath_is_ready(conn))
@@ -2705,13 +2678,11 @@ static quicly_error_t release_abandoned_path_credit(quicly_conn_t *conn)
     return provision_multipath_cids(conn);
 }
 
-/* on resource exhaustion, schedule rejection and leave *ps NULL; the received frame is otherwise handled */
 static quicly_error_t alloc_peer_path_space(quicly_conn_t *conn, uint32_t path_id, quicly_path_space_t **ps)
 {
     *ps = NULL;
     size_t slot = find_free_path_space_slot(conn);
-    if (slot == SIZE_MAX)
-        return reject_path_for_resource_limit(conn, path_id);
+    assert(slot != SIZE_MAX);
     quicly_error_t ret = alloc_path_space(conn, slot, path_id);
     if (ret == 0) {
         *ps = conn->path_spaces[slot];
@@ -2882,6 +2853,25 @@ static quicly_error_t retire_path_address_dcid(quicly_conn_t *conn, struct st_qu
     return 0;
 }
 
+static inline int path_space_has_candidates(const quicly_path_space_t *ps)
+{
+    for (size_t a = 1; a < PTLS_ELEMENTSOF(ps->addrs); ++a)
+        if (ps->addrs[a] != NULL)
+            return 1;
+    return 0;
+}
+
+static void clear_abandoned_pn_space(quicly_path_space_t *ps)
+{
+    if (ps->recovery != NULL && ps->recovery->pn_space != NULL) {
+        struct st_quicly_pn_space_t *space = ps->recovery->pn_space;
+        quicly_ranges_clear(&space->ack_queue);
+        space->largest_pn_received_at = INFINITY;
+        space->unacked_count = 0;
+        space->send_ack_at = INT64_MAX;
+    }
+}
+
 static int destroy_path_state(quicly_conn_t *conn, size_t path_index)
 {
     struct st_quicly_conn_path_t *path = get_path(conn, path_index);
@@ -2892,34 +2882,15 @@ static int destroy_path_state(quicly_conn_t *conn, size_t path_index)
     size_t ps_index, cand_index;
     decode_flat_path_index(path_index, &ps_index, &cand_index);
 
-    /* preserve a pending PATH_ABANDON before releasing the last address; allocation failure leaves the path intact so
-     * retention cleanup can be retried */
-    if (quicly_is_multipath(conn) &&
-        (ps->path_abandon.sender == QUICLY_SENDER_STATE_SEND || ps->path_abandon.sender == QUICLY_SENDER_STATE_UNACKED)) {
-        int is_last = 1;
-        for (size_t i = 0; i < PTLS_ELEMENTSOF(ps->addrs); ++i)
-            if (i != cand_index && ps->addrs[i] != NULL)
-                is_last = 0;
-        if (is_last) {
-            quicly_error_t ret =
-                enqueue_retired_path_abandon(conn, ps->path_id, ps->path_abandon.error_code, ps->path_abandon.sender);
-            if (ret != 0)
-                return ret;
-        }
-    }
-
     free_path_address(ps->addrs[cand_index]);
     ps->addrs[cand_index] = NULL;
 
-    if (quicly_is_multipath(conn)) {
-        int has_any = 0;
-        for (size_t i = 0; i < PTLS_ELEMENTSOF(ps->addrs); ++i) {
-            if (ps->addrs[i] != NULL) {
-                has_any = 1;
-                break;
-            }
-        }
-        if (!has_any) {
+    if (quicly_is_multipath(conn) && ps->addrs[0] == NULL && !path_space_has_candidates(ps)) {
+        /* retain the slot until any pending PATH_ABANDON is acknowledged */
+        if (ps->path_abandon.sender == QUICLY_SENDER_STATE_SEND || ps->path_abandon.sender == QUICLY_SENDER_STATE_UNACKED) {
+            clear_abandoned_pn_space(ps);
+            quicly_local_cid_clear(&ps->local_cid_set);
+        } else {
             free_path_space(ps);
             conn->path_spaces[ps_index] = NULL;
         }
@@ -2946,11 +2917,7 @@ static quicly_error_t expire_abandoned_path_state(quicly_conn_t *conn, size_t pa
 
     /* keep slot 0 allocated until connection teardown while clearing its PN state after 3 PTOs */
     if (path_index == 0) {
-        struct st_quicly_pn_space_t *space = path->path_space->recovery->pn_space;
-        quicly_ranges_clear(&space->ack_queue);
-        space->largest_pn_received_at = INFINITY;
-        space->unacked_count = 0;
-        space->send_ack_at = INT64_MAX;
+        clear_abandoned_pn_space(path->path_space);
         path->abandoned_at = INT64_MAX;
     } else {
         return destroy_path_state(conn, path_index);
@@ -3321,12 +3288,6 @@ void quicly_free(quicly_conn_t *conn)
         }
     }
 
-    while (conn->retired_path_abandon != NULL) {
-        struct st_quicly_retired_path_abandon_t *pending = conn->retired_path_abandon;
-        conn->retired_path_abandon = pending->next;
-        free(pending);
-    }
-
     kh_destroy(quicly_stream_t, conn->streams);
 
     /* `crytpo.tls` is disposed late, because logging relies on `ptls_skip_tracing` */
@@ -3501,7 +3462,7 @@ int quicly_encode_transport_parameter_list(ptls_buffer_t *buf, const quicly_tran
     int is_handshake = original_dcid != NULL || initial_scid != NULL || retry_scid != NULL || stateless_reset_token != NULL;
     int ret;
 
-    if (params->initial_max_path_id > (is_handshake ? QUICLY_MAX_PATH_ID : UINT32_MAX))
+    if (params->initial_max_path_id > (is_handshake ? QUICLY_MAX_PATH_SPACES - 1 : UINT32_MAX))
         return PTLS_ERROR_LIBRARY;
 
 #define PUSH_TP(buf, id, block)                                                                                                    \
@@ -3849,14 +3810,19 @@ static int collect_transport_parameters(ptls_t *tls, struct st_ptls_handshake_pr
     return type == get_transport_parameters_extension_id(conn->super.version);
 }
 
+static quicly_error_t validate_local_multipath_config(const quicly_context_t *ctx)
+{
+    if (ctx->transport_params.initial_max_path_id > QUICLY_MAX_PATH_SPACES - 1 ||
+        (local_multipath_enabled(&ctx->transport_params) && ctx->cid_encryptor == NULL))
+        return PTLS_ERROR_LIBRARY;
+    return 0;
+}
+
 static quicly_conn_t *create_connection(quicly_context_t *ctx, uint32_t protocol_version, const char *server_name,
                                         struct sockaddr *remote_addr, struct sockaddr *local_addr, ptls_iovec_t *remote_cid,
                                         const quicly_cid_plaintext_t *local_cid, ptls_handshake_properties_t *handshake_properties,
                                         void *appdata)
 {
-    if (ctx->transport_params.initial_max_path_id > QUICLY_MAX_PATH_ID ||
-        ((ctx->transport_params.enable_multipath || ctx->transport_params.initial_max_path_id != 0) && ctx->cid_encryptor == NULL))
-        return NULL;
     ptls_log_conn_state_t log_state_override;
     ptls_t *tls;
     quicly_conn_t *conn = NULL;
@@ -4092,6 +4058,8 @@ quicly_error_t quicly_connect(quicly_conn_t **_conn, quicly_context_t *ctx, cons
         }
     }
 
+    if ((ret = validate_local_multipath_config(ctx)) != 0)
+        goto Exit;
     if ((conn = create_connection(ctx, ctx->initial_version, server_name, dest_addr, src_addr, NULL, new_cid, handshake_properties,
                                   appdata)) == NULL) {
         ret = PTLS_ERROR_NO_MEMORY;
@@ -4780,31 +4748,15 @@ static quicly_error_t on_ack_path_abandon(quicly_sentmap_t *map, const quicly_se
 {
     quicly_conn_t *conn = get_conn_from_sentmap(map);
     quicly_path_space_t *ps = find_path_space_by_id(conn, sent->data.path_abandon.path_id);
-    if (ps == NULL) {
-        for (struct st_quicly_retired_path_abandon_t **ref = &conn->retired_path_abandon; *ref != NULL; ref = &(*ref)->next) {
-            struct st_quicly_retired_path_abandon_t *pending = *ref;
-            if (pending->path_id != sent->data.path_abandon.path_id)
-                continue;
-            if (acked) {
-                *ref = pending->next;
-                free(pending);
-            } else {
-                pending->sender = on_ack_control(conn, packet, acked, pending->sender);
-            }
-            return 0;
-        }
-        /* late ACK/loss callbacks after a record was removed are harmless; path IDs are never reused */
+    if (ps == NULL)
         return 0;
-    }
     ps->path_abandon.sender = on_ack_control(conn, packet, acked, ps->path_abandon.sender);
-    if (acked) {
-        if (ps->path_id != 0 && ps->addrs[0] == NULL) {
-            size_t slot = find_path_space_slot(conn, ps);
-            assert(slot != SIZE_MAX);
-            free_path_space(ps);
-            conn->path_spaces[slot] = NULL;
-            return release_abandoned_path_credit(conn);
-        }
+    if (acked && ps->path_id != 0 && ps->addrs[0] == NULL && !path_space_has_candidates(ps)) {
+        size_t slot = find_path_space_slot(conn, ps);
+        assert(slot != SIZE_MAX);
+        free_path_space(ps);
+        conn->path_spaces[slot] = NULL;
+        return release_abandoned_path_credit(conn);
     }
     return 0;
 }
@@ -4975,14 +4927,6 @@ static uint64_t path_send_allowance(quicly_conn_t *conn, size_t path_index)
 static inline int path_validation_ready(const quicly_conn_t *conn)
 {
     return conn->application != NULL && conn->application->cipher.egress.key.header_protection != NULL;
-}
-
-static inline int path_space_has_candidates(const quicly_path_space_t *ps)
-{
-    for (size_t a = 1; a < PTLS_ELEMENTSOF(ps->addrs); ++a)
-        if (ps->addrs[a] != NULL)
-            return 1;
-    return 0;
 }
 
 static int has_any_non_abandoned_path(quicly_conn_t *conn)
@@ -7274,20 +7218,6 @@ static int update_traffic_key_cb(ptls_update_traffic_key_t *self, ptls_t *tls, i
     return 0;
 }
 
-static quicly_error_t send_path_abandon(quicly_conn_t *conn, quicly_send_context_t *s, uint32_t path_id, uint64_t error_code)
-{
-    quicly_sent_t *sent;
-    quicly_error_t ret =
-        allocate_ack_eliciting_frame(conn, s, quicly_path_abandon_frame_capacity(path_id, error_code), &sent, on_ack_path_abandon);
-    if (ret != 0)
-        return ret;
-    sent->data.path_abandon.path_id = path_id;
-    sent->data.path_abandon.error_code = error_code;
-    s->dst = quicly_encode_path_abandon_frame(s->dst, path_id, error_code);
-    ++conn->super.stats.num_frames_sent.path_abandon;
-    return 0;
-}
-
 static quicly_error_t send_other_control_frames(quicly_conn_t *conn, quicly_send_context_t *s)
 {
     quicly_error_t ret;
@@ -7353,19 +7283,16 @@ static quicly_error_t send_other_control_frames(quicly_conn_t *conn, quicly_send
             quicly_path_space_t *ps = conn->path_spaces[i];
             if (ps == NULL || ps->path_abandon.sender != QUICLY_SENDER_STATE_SEND || ps->path_id > conn->super.remote.max_path_id)
                 continue;
-            if ((ret = send_path_abandon(conn, s, ps->path_id, ps->path_abandon.error_code)) != 0)
+            quicly_sent_t *sent;
+            if ((ret = allocate_ack_eliciting_frame(conn, s,
+                                                    quicly_path_abandon_frame_capacity(ps->path_id, ps->path_abandon.error_code),
+                                                    &sent, on_ack_path_abandon)) != 0)
                 return ret;
+            sent->data.path_abandon.path_id = ps->path_id;
+            sent->data.path_abandon.error_code = ps->path_abandon.error_code;
+            s->dst = quicly_encode_path_abandon_frame(s->dst, ps->path_id, ps->path_abandon.error_code);
             ps->path_abandon.sender = QUICLY_SENDER_STATE_UNACKED;
-        }
-
-        /* retention expiry and resource-limit rejections outlive path-space slots */
-        for (struct st_quicly_retired_path_abandon_t *pending = conn->retired_path_abandon; pending != NULL;
-             pending = pending->next) {
-            if (pending->sender != QUICLY_SENDER_STATE_SEND || pending->path_id > conn->super.remote.max_path_id)
-                continue;
-            if ((ret = send_path_abandon(conn, s, pending->path_id, pending->error_code)) != 0)
-                return ret;
-            pending->sender = QUICLY_SENDER_STATE_UNACKED;
+            ++conn->super.stats.num_frames_sent.path_abandon;
         }
     }
 
@@ -9486,11 +9413,8 @@ static quicly_error_t handle_path_abandon_frame(quicly_conn_t *conn, struct st_q
         }
         return 0;
     }
-    if (ps == NULL) {
-        ret = alloc_peer_path_space(conn, (uint32_t)frame.path_id, &ps);
-        if (ret != 0 || ps == NULL)
-            return ret;
-    }
+    if (ps == NULL && (ret = alloc_peer_path_space(conn, (uint32_t)frame.path_id, &ps)) != 0)
+        return ret;
 
     int has_viable_path = 0;
     for (size_t i = 0; i < PTLS_ELEMENTSOF(conn->path_spaces); ++i) {
@@ -9515,27 +9439,16 @@ static quicly_error_t handle_path_abandon_frame(quicly_conn_t *conn, struct st_q
         if (ps->path_id <= conn->super.remote.max_path_id)
             conn->egress.pending_flows |= QUICLY_PENDING_FLOW_OTHERS_BIT;
     }
-    size_t ps_index = find_path_space_slot(conn, ps);
     if (ps->addrs[0] != NULL)
-        return do_delete_path(conn, ps_index);
+        return do_delete_path(conn, find_path_space_slot(conn, ps));
 
-    int has_any_addr = 0;
     for (size_t i = 1; i < PTLS_ELEMENTSOF(ps->addrs); ++i) {
-        if (ps->addrs[i] != NULL) {
+        if (ps->addrs[i] != NULL)
             abandon_path_address(conn, ps->addrs[i]);
-            has_any_addr = 1;
-        }
     }
-    if ((ret = retire_all_remote_cids(conn, ps)) != 0)
-        return ret;
-    if (!has_any_addr && ps->path_id != 0 && ps->path_id > conn->super.remote.max_path_id) {
-        if ((ret = enqueue_retired_path_abandon(conn, ps->path_id, ps->path_abandon.error_code, ps->path_abandon.sender)) != 0)
-            return ret;
-        free_path_space(ps);
-        conn->path_spaces[ps_index] = NULL;
-        return release_abandoned_path_credit(conn);
-    }
-    return 0;
+    if (!path_space_has_candidates(ps))
+        quicly_local_cid_clear(&ps->local_cid_set);
+    return retire_all_remote_cids(conn, ps);
 }
 
 static quicly_error_t handle_path_status_frame(quicly_conn_t *conn, struct st_quicly_handle_payload_state_t *state)
@@ -9552,11 +9465,8 @@ static quicly_error_t handle_path_status_frame(quicly_conn_t *conn, struct st_qu
         return 0;
 
     quicly_path_space_t *ps = find_path_space_by_id(conn, (uint32_t)frame.path_id);
-    if (ps == NULL) {
-        ret = alloc_peer_path_space(conn, (uint32_t)frame.path_id, &ps);
-        if (ret != 0 || ps == NULL)
-            return ret;
-    }
+    if (ps == NULL && (ret = alloc_peer_path_space(conn, (uint32_t)frame.path_id, &ps)) != 0)
+        return ret;
     if (ps->peer_status_known && frame.sequence <= ps->peer_status_seq)
         return 0;
     ps->peer_status_known = 1;
@@ -9615,11 +9525,8 @@ static quicly_error_t handle_path_new_connection_id_frame(quicly_conn_t *conn, s
         return QUICLY_TRANSPORT_ERROR_PROTOCOL_VIOLATION;
     log_new_connection_id(conn, &frame.base);
     quicly_path_space_t *ps = find_path_space_by_id(conn, (uint32_t)frame.path_id);
-    if (ps == NULL) {
-        ret = alloc_peer_path_space(conn, (uint32_t)frame.path_id, &ps);
-        if (ret != 0 || ps == NULL)
-            return ret;
-    }
+    if (ps == NULL && (ret = alloc_peer_path_space(conn, (uint32_t)frame.path_id, &ps)) != 0)
+        return ret;
     return register_remote_cid(conn, ps, &frame.base);
 }
 
@@ -9738,8 +9645,7 @@ static quicly_error_t handle_path_cids_blocked_frame(quicly_conn_t *conn, struct
     if (ps == NULL) {
         if (frame.next_sequence != 0)
             return QUICLY_TRANSPORT_ERROR_PROTOCOL_VIOLATION;
-        ret = alloc_peer_path_space(conn, (uint32_t)frame.path_id, &ps);
-        if (ret != 0 || ps == NULL)
+        if ((ret = alloc_peer_path_space(conn, (uint32_t)frame.path_id, &ps)) != 0)
             return ret;
     }
     if (frame.next_sequence > ps->local_cid_set._next_sequence)
@@ -10125,6 +10031,8 @@ quicly_error_t quicly_accept(quicly_conn_t **conn, quicly_context_t *ctx, struct
     }
 
     /* create connection */
+    if ((ret = validate_local_multipath_config(ctx)) != 0)
+        goto Exit;
     if ((*conn = create_connection(ctx, packet->version, NULL, src_addr, dest_addr, &packet->cid.src, new_cid, handshake_properties,
                                    appdata)) == NULL) {
         ret = PTLS_ERROR_NO_MEMORY;

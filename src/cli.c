@@ -1770,7 +1770,7 @@ int main(int argc, char **argv)
                 char *endptr;
                 errno = 0;
                 unsigned long long val = strtoull(optarg, &endptr, 10);
-                if (*optarg < '0' || *optarg > '9' || *endptr != '\0' || errno == ERANGE || val > QUICLY_MAX_PATH_ID) {
+                if (*optarg < '0' || *optarg > '9' || *endptr != '\0' || errno == ERANGE || val > QUICLY_MAX_PATHS - 1) {
                     fprintf(stderr, "failed to parse initial-max-path-id: %s\n", optarg);
                     exit(1);
                 }
@@ -2119,11 +2119,10 @@ int main(int argc, char **argv)
             ptls_fusion_is_supported_by_cpu() ? &ptls_fusion_quiclb :
 #endif
                                               &ptls_openssl_quiclb;
-        ctx.cid_encryptor = (ctx.transport_params.enable_multipath || ctx.transport_params.initial_max_path_id != 0)
-                                ? quicly_new_cid_encryptor(cid_cipher, &ptls_openssl_aes128ecb, &ptls_openssl_sha256, cid_key_vec,
-                                                           12)
-                                : quicly_new_default_cid_encryptor(cid_cipher, &ptls_openssl_aes128ecb, &ptls_openssl_sha256,
-                                                                   cid_key_vec);
+        ctx.cid_encryptor =
+            (ctx.transport_params.enable_multipath || ctx.transport_params.initial_max_path_id != 0)
+                ? quicly_new_cid_encryptor(cid_cipher, &ptls_openssl_aes128ecb, &ptls_openssl_sha256, cid_key_vec, 12)
+                : quicly_new_default_cid_encryptor(cid_cipher, &ptls_openssl_aes128ecb, &ptls_openssl_sha256, cid_key_vec);
     }
     if (argc != 2) {
         fprintf(stderr, "missing host and port\n");
