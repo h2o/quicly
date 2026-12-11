@@ -141,6 +141,7 @@ typedef struct st_quicly_path_scheduler_t {
     int (*is_path_eligible)(struct st_quicly_path_scheduler_t *sched, quicly_conn_t *conn, size_t path_index);
     /**
      * optional stream-data policy for an available path; when NULL, uses built-in primary/backup/PTO preference.
+     * must be non-mutating and must not modify connection or path state.
      */
     int (*can_send_data)(struct st_quicly_path_scheduler_t *sched, quicly_conn_t *conn, size_t path_index);
 } quicly_path_scheduler_t;
