@@ -326,7 +326,6 @@ typedef struct st_quicly_path_recovery_t {
         uint32_t new_rtt;
         uint32_t cwnd;
     } jumpstart;
-    uint32_t egress_aead_path_id;
     uint16_t max_udp_payload_size;
     uint8_t try_jumpstart : 1;
 } quicly_path_recovery_t;
@@ -382,12 +381,6 @@ struct st_quicly_delayed_packet_t {
     uint8_t bytes[1];
 };
 
-struct st_quicly_local_cid_map_entry_t {
-    uint32_t path_id;
-    uint32_t cid_gen;
-    uint8_t active;
-};
-
 struct st_quicly_conn_t {
     struct _st_quicly_conn_public_t super;
     quicly_path_space_t path_space_0;
@@ -399,8 +392,6 @@ struct st_quicly_conn_t {
     quicly_address_t local_handshake_address;
     quicly_local_cid_alloc_t cid_tag_alloc;
     uint8_t local_multipath_enabled : 1;
-    uint16_t local_cid_path_map_capacity;
-    struct st_quicly_local_cid_map_entry_t *local_cid_path_map;
     /**
      * the initial context
      */
@@ -693,80 +684,25 @@ static int application_path_is_eligible(quicly_conn_t *conn, size_t path_index)
     return sched == NULL || sched->is_path_eligible == NULL || sched->is_path_eligible(sched, conn, path_index);
 }
 
-static size_t max_local_cid_tag_plus_one(const quicly_path_space_t *ps)
-{
-    size_t need = 0;
-    for (size_t i = 0; i < PTLS_ELEMENTSOF(ps->local_cid_set.cids); ++i) {
-        const quicly_local_cid_t *c = &ps->local_cid_set.cids[i];
-        if (c->state != QUICLY_LOCAL_CID_STATE_IDLE && (size_t)c->cid_tag + 1 > need)
-            need = (size_t)c->cid_tag + 1;
-    }
-    return need;
-}
-
-static void sync_local_cid_entries(struct st_quicly_local_cid_map_entry_t *map, const quicly_path_space_t *ps)
-{
-    size_t size = PTLS_ELEMENTSOF(ps->local_cid_set.cids);
-    for (size_t i = 0; i < size; ++i) {
-        const quicly_local_cid_t *c = &ps->local_cid_set.cids[i];
-        if (c->state != QUICLY_LOCAL_CID_STATE_IDLE) {
-            map[c->cid_tag] = (struct st_quicly_local_cid_map_entry_t){
-                .path_id = ps->path_id,
-                .cid_gen = c->cid_gen,
-                .active = 1,
-            };
-        }
-    }
-}
-
-static quicly_error_t sync_local_cid_map(quicly_conn_t *conn, quicly_path_space_t *ps)
-{
-    if (conn->super.ctx->cid_encryptor == NULL || !quicly_is_multipath(conn))
-        return 0;
-    size_t needed = max_local_cid_tag_plus_one(ps);
-    if (conn->local_cid_path_map_capacity == 0 && conn->path_spaces[0] != NULL && conn->path_spaces[0] != ps) {
-        size_t p0_needed = max_local_cid_tag_plus_one(conn->path_spaces[0]);
-        if (p0_needed > needed)
-            needed = p0_needed;
-    }
-    if (conn->local_cid_path_map_capacity == 0 || conn->local_cid_path_map_capacity < needed) {
-        size_t old_capacity = conn->local_cid_path_map_capacity;
-        size_t capacity = old_capacity != 0 ? old_capacity * 2 : 16;
-        while (capacity < needed)
-            capacity *= 2;
-        struct st_quicly_local_cid_map_entry_t *map = realloc(conn->local_cid_path_map, capacity * sizeof(*map));
-        if (map == NULL)
-            return PTLS_ERROR_NO_MEMORY;
-        memset(map + old_capacity, 0, (capacity - old_capacity) * sizeof(*map));
-        conn->local_cid_path_map = map;
-        conn->local_cid_path_map_capacity = (uint16_t)capacity;
-        if (old_capacity == 0 && conn->path_spaces[0] != NULL && conn->path_spaces[0] != ps)
-            sync_local_cid_entries(map, conn->path_spaces[0]);
-    }
-    sync_local_cid_entries(conn->local_cid_path_map, ps);
-    return 0;
-}
-
 static int resolve_local_cid_path_id(quicly_conn_t *conn, const quicly_decoded_packet_t *packet, uint32_t *path_id)
 {
     uint8_t tag = packet->cid.dest.plaintext.path_id;
     uint32_t gen = packet->cid.dest.plaintext.cid_gen;
     if (tag >= QUICLY_MAX_PATH_ID)
         return 0;
-    if (conn->local_cid_path_map == NULL) {
-        if (conn->path_spaces[0] != NULL && conn->path_spaces[0]->local_cid_set.cids[0].state != QUICLY_LOCAL_CID_STATE_IDLE &&
-            conn->path_spaces[0]->local_cid_set.cids[0].cid_tag == tag &&
-            conn->path_spaces[0]->local_cid_set.cids[0].cid_gen == gen) {
-            *path_id = 0;
-            return 1;
+    for (size_t p = 0; p < PTLS_ELEMENTSOF(conn->path_spaces); ++p) {
+        const quicly_path_space_t *ps = conn->path_spaces[p];
+        if (ps == NULL)
+            continue;
+        for (size_t i = 0; i < PTLS_ELEMENTSOF(ps->local_cid_set.cids); ++i) {
+            const quicly_local_cid_t *c = &ps->local_cid_set.cids[i];
+            if (c->state != QUICLY_LOCAL_CID_STATE_IDLE && c->cid_tag == tag && c->cid_gen == gen) {
+                *path_id = ps->path_id;
+                return 1;
+            }
         }
-        return 0;
     }
-    if (tag >= conn->local_cid_path_map_capacity || !conn->local_cid_path_map[tag].active ||
-        conn->local_cid_path_map[tag].cid_gen != gen)
-        return 0;
-    *path_id = conn->local_cid_path_map[tag].path_id;
-    return 1;
+    return 0;
 }
 
 static inline quicly_path_space_t *find_path_space_by_id(quicly_conn_t *conn, uint32_t path_id)
@@ -2705,12 +2641,6 @@ static quicly_error_t alloc_path_space(quicly_conn_t *conn, size_t path_index, u
         quicly_local_cid_init_set_shared(&ps->local_cid_set, conn->super.ctx->cid_encryptor, &new_cid, &conn->cid_tag_alloc, 1);
         if (ps->local_cid_set.cids[0].state != QUICLY_LOCAL_CID_STATE_IDLE)
             ps->local_cid_set.cids[0].state = QUICLY_LOCAL_CID_STATE_PENDING;
-        quicly_error_t map_ret = sync_local_cid_map(conn, ps);
-        if (map_ret != 0) {
-            quicly_local_cid_clear(&ps->local_cid_set);
-            free(ps);
-            return map_ret;
-        }
 
         for (size_t i = 0; i < PTLS_ELEMENTSOF(ps->remote_cid_set.cids); i++)
             ps->remote_cid_set.cids[i] = (quicly_remote_cid_t){
@@ -2730,10 +2660,6 @@ static quicly_error_t provision_multipath_cids(quicly_conn_t *conn)
         conn->application->cipher.ingress.aead[0] == NULL || conn->super.ctx->cid_encryptor == NULL)
         return 0;
 
-    quicly_error_t ret = sync_local_cid_map(conn, conn->path_spaces[0]);
-    if (ret != 0)
-        return ret;
-
     uint64_t max_id = conn->super.local.max_path_id < conn->super.remote.max_path_id ? conn->super.local.max_path_id
                                                                                      : conn->super.remote.max_path_id;
     if (max_id > QUICLY_MAX_MP_PATH_ID)
@@ -2750,16 +2676,13 @@ static quicly_error_t provision_multipath_cids(quicly_conn_t *conn)
             size_t slot = find_free_path_space_slot(conn);
             if (slot == SIZE_MAX)
                 break;
-            ret = alloc_path_space(conn, slot, path_id);
+            quicly_error_t ret = alloc_path_space(conn, slot, path_id);
             if (ret != 0)
                 return ret;
             ps = conn->path_spaces[slot];
         }
-        if (ps->addrs[0] != NULL && quicly_local_cid_get_size(&ps->local_cid_set) < size) {
+        if (ps->addrs[0] != NULL && quicly_local_cid_get_size(&ps->local_cid_set) < size)
             quicly_local_cid_set_size(&ps->local_cid_set, size);
-            if ((ret = sync_local_cid_map(conn, ps)) != 0)
-                return ret;
-        }
         if (ps->local_cid_set.cids[0].state == QUICLY_LOCAL_CID_STATE_PENDING)
             conn->egress.pending_flows |= QUICLY_PENDING_FLOW_OTHERS_BIT;
     }
@@ -2838,14 +2761,8 @@ static quicly_error_t new_path(quicly_conn_t *conn, size_t path_index, uint32_t 
     if (ps_index > 0 && cand_index == 0 && conn->application != NULL && conn->application->one_rtt_writable &&
         ps->path_id <= conn->super.remote.max_path_id) {
         size_t size = local_cid_size(conn);
-        if (quicly_local_cid_get_size(&ps->local_cid_set) < size) {
-            if (quicly_local_cid_set_size(&ps->local_cid_set, size))
-                conn->egress.pending_flows |= QUICLY_PENDING_FLOW_OTHERS_BIT;
-            if ((ret = sync_local_cid_map(conn, ps)) != 0) {
-                free(path);
-                return ret;
-            }
-        }
+        if (quicly_local_cid_get_size(&ps->local_cid_set) < size && quicly_local_cid_set_size(&ps->local_cid_set, size))
+            conn->egress.pending_flows |= QUICLY_PENDING_FLOW_OTHERS_BIT;
     }
 
     if ((ret = activate_path_recovery(conn, ps, ps_index)) != 0) {
@@ -2903,16 +2820,8 @@ static void free_path_address(struct st_quicly_conn_path_t *path)
 static void free_path_space(quicly_path_space_t *ps)
 {
     quicly_conn_t *conn = ps->conn;
-    if (conn != NULL) {
-        if (conn->egress.ecn.last_ps == ps)
-            conn->egress.ecn.last_ps = NULL;
-        if (conn->local_cid_path_map != NULL) {
-            for (size_t i = 0; i < conn->local_cid_path_map_capacity; ++i) {
-                if (conn->local_cid_path_map[i].active && conn->local_cid_path_map[i].path_id == ps->path_id)
-                    conn->local_cid_path_map[i].active = 0;
-            }
-        }
-    }
+    if (conn != NULL && conn->egress.ecn.last_ps == ps)
+        conn->egress.ecn.last_ps = NULL;
     quicly_local_cid_clear(&ps->local_cid_set);
     quicly_path_recovery_t *recovery = ps->recovery;
     if (recovery != NULL) {
@@ -3434,7 +3343,6 @@ void quicly_free(quicly_conn_t *conn)
         free(conn->connection_close.reason_phrase);
     quicly_ranges_clear(&conn->abandoned_paths);
     quicly_local_cid_alloc_dispose(&conn->cid_tag_alloc);
-    free(conn->local_cid_path_map);
     free(conn->token.base);
     free(conn);
 }
@@ -5689,7 +5597,7 @@ static quicly_error_t commit_send_packet(quicly_conn_t *conn, quicly_send_contex
     ptls_aead_context_t *encrypt_aead = s->target.cipher->aead;
     uint32_t path_id = quicly_is_multipath(conn) && !QUICLY_PACKET_IS_LONG_HEADER(*s->target.first_byte_at) ? path->path_id : 0;
     if (path_id != 0 && encrypt_aead != NULL) {
-        if (ps->recovery->egress_aead == NULL || ps->recovery->egress_aead_path_id != path_id) {
+        if (ps->recovery->egress_aead == NULL) {
             ptls_cipher_suite_t *cipher = ptls_get_cipher(conn->crypto.tls);
             ptls_aead_context_t *path_aead = NULL;
             int ret;
@@ -5697,10 +5605,7 @@ static quicly_error_t commit_send_packet(quicly_conn_t *conn, quicly_send_contex
                                     conn->application->cipher.egress.secret)) != 0)
                 return ret;
             xor_path_id_iv(path_aead, path_id);
-            if (ps->recovery->egress_aead != NULL)
-                ptls_aead_free(ps->recovery->egress_aead);
             ps->recovery->egress_aead = path_aead;
-            ps->recovery->egress_aead_path_id = path_id;
         }
         encrypt_aead = ps->recovery->egress_aead;
     }
@@ -7457,8 +7362,6 @@ static int update_traffic_key_cb(ptls_update_traffic_key_t *self, ptls_t *tls, i
         if (conn->path_spaces[0]->local_cid_set.cids[0].cid.len != 0 &&
             quicly_local_cid_set_size(&conn->path_spaces[0]->local_cid_set, size))
             conn->egress.pending_flows |= QUICLY_PENDING_FLOW_OTHERS_BIT;
-        if ((ret = compress_handshake_result(sync_local_cid_map(conn, conn->path_spaces[0]))) != 0)
-            return ret;
         if ((ret = compress_handshake_result(provision_multipath_cids(conn))) != 0)
             return ret;
         rearm_deferred_control_frames(conn);
@@ -7582,13 +7485,6 @@ static quicly_error_t send_other_control_frames(quicly_conn_t *conn, quicly_send
                 /* PENDING CIDs are located at the front */
                 struct st_quicly_local_cid_t *c = &ps->local_cid_set.cids[i];
                 if (c->state != QUICLY_LOCAL_CID_STATE_PENDING)
-                    break;
-                /* A failed map growth can leave a new CID pending. Retry before putting it on the wire. */
-                if (quicly_is_multipath(conn) && conn->super.ctx->cid_encryptor != NULL &&
-                    (c->cid_tag >= conn->local_cid_path_map_capacity || !conn->local_cid_path_map[c->cid_tag].active ||
-                     conn->local_cid_path_map[c->cid_tag].path_id != ps->path_id ||
-                     conn->local_cid_path_map[c->cid_tag].cid_gen != c->cid_gen) &&
-                    (ret = sync_local_cid_map(conn, ps)) != 0)
                     break;
                 if ((ret = send_new_connection_id(conn, s, ps, c)) != 0)
                     break;
@@ -8404,8 +8300,6 @@ quicly_error_t quicly_send(quicly_conn_t *conn, quicly_address_t *dest, quicly_a
                         PTLS_LOG_ELEMENT_NUMBER(retire_prior_to, ps->local_cid_set.retire_prior_to);
                     });
                     conn->egress.pending_flows |= QUICLY_PENDING_FLOW_OTHERS_BIT;
-                    if ((ret = sync_local_cid_map(conn, ps)) != 0)
-                        goto Exit;
                 } else if (exhausted) {
                     conn->super.stats.num_local_cid_exhaustion = 1;
                 }
@@ -9916,8 +9810,6 @@ static quicly_error_t retire_local_cid(quicly_conn_t *conn, struct st_quicly_han
     if (ret == 0) {
         if (exhausted)
             conn->super.stats.num_local_cid_exhaustion = 1;
-        if ((ret = sync_local_cid_map(conn, ps)) != 0)
-            return ret;
         if (has_pending)
             conn->egress.pending_flows |= QUICLY_PENDING_FLOW_OTHERS_BIT;
     }
@@ -10006,11 +9898,8 @@ static quicly_error_t handle_path_cids_blocked_frame(quicly_conn_t *conn, struct
         return QUICLY_TRANSPORT_ERROR_PROTOCOL_VIOLATION;
     if (ps->path_id <= conn->super.remote.max_path_id) {
         size_t size = local_cid_size(conn);
-        if (quicly_local_cid_get_size(&ps->local_cid_set) < size) {
+        if (quicly_local_cid_get_size(&ps->local_cid_set) < size)
             quicly_local_cid_set_size(&ps->local_cid_set, size);
-            if ((ret = sync_local_cid_map(conn, ps)) != 0)
-                return ret;
-        }
     }
     conn->egress.pending_flows |= QUICLY_PENDING_FLOW_OTHERS_BIT;
 

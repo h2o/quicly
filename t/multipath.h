@@ -489,7 +489,6 @@ static void test_multipath_negotiation(void)
             ok(!quicly_is_multipath(client) && !quicly_is_multipath(server));
             if (!mp_client)
                 ok(!client->super.remote.transport_params.enable_multipath);
-            ok(client->local_cid_path_map == NULL && server->local_cid_path_map == NULL);
             /* single-path fallback preserves negotiated mode across ctx edits and honors can_send_data during validation */
             c_ctx.transport_params.enable_multipath = 1;
             c_ctx.transport_params.initial_max_path_id = 4;
@@ -1702,7 +1701,7 @@ static void test_multipath_custom_recovery(void)
         unlock_now(f.client);
         ok(f.client->path_spaces[1]->remote_cid_set.retired.count == retired_before + 1);
 
-        /* path_id == 255 resolves in local_cid_path_map; out-of-order CID retirement keeps next_expected_cid_seq monotonic;
+        /* path_id == 255 resolves via active local CID scan; out-of-order CID retirement keeps next_expected_cid_seq monotonic;
          * client ignores unsolicited server src_addr; server omits PING on path-0 candidate PATH_RESPONSE */
         if (f.server->path_spaces[2] != NULL) {
             free_path_space(f.server->path_spaces[2]);
@@ -1711,17 +1710,14 @@ static void test_multipath_custom_recovery(void)
         f.server->super.local.max_path_id = QUICLY_MAX_PATH_ID;
         f.server->super.remote.max_path_id = QUICLY_MAX_PATH_ID;
         lock_now(f.server, 0);
-        size_t map_capacity = f.server->local_cid_path_map_capacity;
-        ok(map_capacity == 16);
         uint8_t old_tag = f.server->path_spaces[0]->local_cid_set.cids[0].cid_tag;
-        f.server->cid_tag_alloc.next_tag = (uint8_t)(map_capacity + 1);
+        f.server->cid_tag_alloc.next_tag = 17;
         ok(alloc_path_space(f.server, 2, QUICLY_MAX_PATH_ID) == 0);
-        ok(f.server->local_cid_path_map_capacity == 2 * map_capacity);
         uint32_t resolved_pid = UINT32_MAX;
         quicly_decoded_packet_t fake_pkt = {0};
         fake_pkt.cid.dest.plaintext.path_id = old_tag;
         ok(resolve_local_cid_path_id(f.server, &fake_pkt, &resolved_pid) && resolved_pid == 0);
-        fake_pkt.cid.dest.plaintext.path_id = (uint8_t)map_capacity;
+        fake_pkt.cid.dest.plaintext.path_id = 16;
         ok(!resolve_local_cid_path_id(f.server, &fake_pkt, &resolved_pid));
         fake_pkt.cid.dest.plaintext.path_id = f.server->path_spaces[2]->local_cid_set.cids[0].cid_tag;
         ok(resolve_local_cid_path_id(f.server, &fake_pkt, &resolved_pid) && resolved_pid == QUICLY_MAX_PATH_ID);
@@ -1798,6 +1794,7 @@ static void test_multipath_custom_recovery(void)
            dst.sin.sin_port == get_path(f.client, 1)->address.remote.sin.sin_port);
         f.client->super.ctx = orig_cctx;
 
+        enum en_quicly_local_cid_state_t saved_p1_cid0_state = f.server->path_spaces[1]->local_cid_set.cids[0].state;
         f.server->path_spaces[1]->local_cid_set.cids[0].state = QUICLY_LOCAL_CID_STATE_IDLE;
         size_t reb_cand;
         struct sockaddr_in reb_peer = loopback_addr(45555);
@@ -1805,6 +1802,7 @@ static void test_multipath_custom_recovery(void)
         ok(open_path(f.server, &reb_cand, 1, (struct sockaddr *)&reb_peer, &fake_address.sa) == 0);
         destroy_path_state(f.server, reb_cand);
         unlock_now(f.server);
+        f.server->path_spaces[1]->local_cid_set.cids[0].state = saved_p1_cid0_state;
 
         f.client_policy.eligible = 3;
 
@@ -2119,8 +2117,8 @@ static void test_multipath_scaling_and_churn(void)
         ok(server->abandoned_paths.num_ranges == 1 && server->abandoned_paths.ranges[0].start == 1 &&
            server->abandoned_paths.ranges[0].end == num_rounds + 1);
 
-        /* verify recycled slot now has cid_gen > 0 and rejects a packet decrypted from round 1's stale CID */
-        ok(captured_stale && stale_tag < server->local_cid_path_map_capacity && server->local_cid_path_map[stale_tag].cid_gen > 0);
+        /* verify recycled slot advanced past cid_gen == 0 and rejects a packet decrypted from round 1's stale CID */
+        ok(captured_stale && server->cid_tag_alloc.next_gen != NULL && server->cid_tag_alloc.next_gen[stale_tag] > 1);
         quicly_decoded_packet_t stale_pkt = {0};
         ok(quic_ctx.cid_encryptor->decrypt_cid(quic_ctx.cid_encryptor, &stale_pkt.cid.dest.plaintext, stale_wire_cid.cid,
                                                stale_wire_cid.len) == stale_wire_cid.len);

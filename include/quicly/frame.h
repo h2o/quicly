@@ -682,119 +682,139 @@ Error:
     return QUICLY_TRANSPORT_ERROR_FRAME_ENCODING;
 }
 
-inline size_t quicly_max_path_id_frame_capacity(uint64_t max_path_id)
+static inline size_t quicly_encode_1v_frame_capacity(uint64_t frame_type, uint64_t v)
 {
-    return quicly_encodev_capacity(QUICLY_FRAME_TYPE_MAX_PATH_ID) + quicly_encodev_capacity(max_path_id);
+    return quicly_encodev_capacity(frame_type) + quicly_encodev_capacity(v);
 }
 
-inline uint8_t *quicly_encode_max_path_id_frame(uint8_t *dst, uint64_t max_path_id)
+static inline uint8_t *quicly_encode_1v_frame(uint8_t *dst, uint64_t frame_type, uint64_t v)
 {
-    dst = quicly_encodev(dst, QUICLY_FRAME_TYPE_MAX_PATH_ID);
-    dst = quicly_encodev(dst, max_path_id);
-    return dst;
+    dst = quicly_encodev(dst, frame_type);
+    return quicly_encodev(dst, v);
 }
 
-inline quicly_error_t quicly_decode_max_path_id_frame(const uint8_t **src, const uint8_t *end, quicly_max_path_id_frame_t *frame)
+static inline quicly_error_t quicly_decode_1v_frame(const uint8_t **src, const uint8_t *end, uint64_t *v)
 {
-    if ((frame->max_path_id = quicly_decodev(src, end)) == UINT64_MAX)
+    if ((*v = quicly_decodev(src, end)) == UINT64_MAX)
         return QUICLY_TRANSPORT_ERROR_FRAME_ENCODING;
     return 0;
 }
 
+static inline size_t quicly_encode_2v_frame_capacity(uint64_t frame_type, uint64_t v1, uint64_t v2)
+{
+    return quicly_encodev_capacity(frame_type) + quicly_encodev_capacity(v1) + quicly_encodev_capacity(v2);
+}
+
+static inline uint8_t *quicly_encode_2v_frame(uint8_t *dst, uint64_t frame_type, uint64_t v1, uint64_t v2)
+{
+    dst = quicly_encodev(dst, frame_type);
+    dst = quicly_encodev(dst, v1);
+    return quicly_encodev(dst, v2);
+}
+
+static inline quicly_error_t quicly_decode_2v_frame(const uint8_t **src, const uint8_t *end, uint64_t *v1, uint64_t *v2)
+{
+    if ((*v1 = quicly_decodev(src, end)) == UINT64_MAX || (*v2 = quicly_decodev(src, end)) == UINT64_MAX)
+        return QUICLY_TRANSPORT_ERROR_FRAME_ENCODING;
+    return 0;
+}
+
+static inline uint8_t *quicly_encode_new_connection_id_body(uint8_t *dst, uint64_t sequence, uint64_t retire_prior_to,
+                                                            const uint8_t *cid, uint8_t cid_len,
+                                                            const uint8_t *stateless_reset_token)
+{
+    dst = quicly_encodev(dst, sequence);
+    dst = quicly_encodev(dst, retire_prior_to);
+    *dst++ = cid_len;
+    memcpy(dst, cid, cid_len);
+    dst += cid_len;
+    memcpy(dst, stateless_reset_token, QUICLY_STATELESS_RESET_TOKEN_LEN);
+    return dst + QUICLY_STATELESS_RESET_TOKEN_LEN;
+}
+
+inline size_t quicly_max_path_id_frame_capacity(uint64_t max_path_id)
+{
+    return quicly_encode_1v_frame_capacity(QUICLY_FRAME_TYPE_MAX_PATH_ID, max_path_id);
+}
+
+inline uint8_t *quicly_encode_max_path_id_frame(uint8_t *dst, uint64_t max_path_id)
+{
+    return quicly_encode_1v_frame(dst, QUICLY_FRAME_TYPE_MAX_PATH_ID, max_path_id);
+}
+
+inline quicly_error_t quicly_decode_max_path_id_frame(const uint8_t **src, const uint8_t *end, quicly_max_path_id_frame_t *frame)
+{
+    return quicly_decode_1v_frame(src, end, &frame->max_path_id);
+}
+
 inline size_t quicly_paths_blocked_frame_capacity(uint64_t max_path_id)
 {
-    return quicly_encodev_capacity(QUICLY_FRAME_TYPE_PATHS_BLOCKED) + quicly_encodev_capacity(max_path_id);
+    return quicly_encode_1v_frame_capacity(QUICLY_FRAME_TYPE_PATHS_BLOCKED, max_path_id);
 }
 
 inline uint8_t *quicly_encode_paths_blocked_frame(uint8_t *dst, uint64_t max_path_id)
 {
-    dst = quicly_encodev(dst, QUICLY_FRAME_TYPE_PATHS_BLOCKED);
-    dst = quicly_encodev(dst, max_path_id);
-    return dst;
+    return quicly_encode_1v_frame(dst, QUICLY_FRAME_TYPE_PATHS_BLOCKED, max_path_id);
 }
 
 inline quicly_error_t quicly_decode_paths_blocked_frame(const uint8_t **src, const uint8_t *end,
                                                         quicly_paths_blocked_frame_t *frame)
 {
-    if ((frame->max_path_id = quicly_decodev(src, end)) == UINT64_MAX)
-        return QUICLY_TRANSPORT_ERROR_FRAME_ENCODING;
-    return 0;
+    return quicly_decode_1v_frame(src, end, &frame->max_path_id);
 }
 
 inline size_t quicly_path_cids_blocked_frame_capacity(uint64_t path_id, uint64_t next_sequence)
 {
-    return quicly_encodev_capacity(QUICLY_FRAME_TYPE_PATH_CIDS_BLOCKED) + quicly_encodev_capacity(path_id) +
-           quicly_encodev_capacity(next_sequence);
+    return quicly_encode_2v_frame_capacity(QUICLY_FRAME_TYPE_PATH_CIDS_BLOCKED, path_id, next_sequence);
 }
 
 inline uint8_t *quicly_encode_path_cids_blocked_frame(uint8_t *dst, uint64_t path_id, uint64_t next_sequence)
 {
-    dst = quicly_encodev(dst, QUICLY_FRAME_TYPE_PATH_CIDS_BLOCKED);
-    dst = quicly_encodev(dst, path_id);
-    dst = quicly_encodev(dst, next_sequence);
-    return dst;
+    return quicly_encode_2v_frame(dst, QUICLY_FRAME_TYPE_PATH_CIDS_BLOCKED, path_id, next_sequence);
 }
 
 inline quicly_error_t quicly_decode_path_cids_blocked_frame(const uint8_t **src, const uint8_t *end,
                                                             quicly_path_cids_blocked_frame_t *frame)
 {
-    if ((frame->path_id = quicly_decodev(src, end)) == UINT64_MAX)
-        return QUICLY_TRANSPORT_ERROR_FRAME_ENCODING;
-    if ((frame->next_sequence = quicly_decodev(src, end)) == UINT64_MAX)
-        return QUICLY_TRANSPORT_ERROR_FRAME_ENCODING;
-    return 0;
+    return quicly_decode_2v_frame(src, end, &frame->path_id, &frame->next_sequence);
 }
 
 inline size_t quicly_path_status_frame_capacity(int is_backup, uint64_t path_id, uint64_t sequence)
 {
-    uint64_t frame_type = is_backup ? QUICLY_FRAME_TYPE_PATH_STATUS_BACKUP : QUICLY_FRAME_TYPE_PATH_STATUS_AVAILABLE;
-    return quicly_encodev_capacity(frame_type) + quicly_encodev_capacity(path_id) + quicly_encodev_capacity(sequence);
+    return quicly_encode_2v_frame_capacity(
+        is_backup ? QUICLY_FRAME_TYPE_PATH_STATUS_BACKUP : QUICLY_FRAME_TYPE_PATH_STATUS_AVAILABLE, path_id, sequence);
 }
 
 inline uint8_t *quicly_encode_path_status_frame(uint8_t *dst, int is_backup, uint64_t path_id, uint64_t sequence)
 {
-    dst = quicly_encodev(dst, is_backup ? QUICLY_FRAME_TYPE_PATH_STATUS_BACKUP : QUICLY_FRAME_TYPE_PATH_STATUS_AVAILABLE);
-    dst = quicly_encodev(dst, path_id);
-    dst = quicly_encodev(dst, sequence);
-    return dst;
+    return quicly_encode_2v_frame(dst, is_backup ? QUICLY_FRAME_TYPE_PATH_STATUS_BACKUP : QUICLY_FRAME_TYPE_PATH_STATUS_AVAILABLE,
+                                  path_id, sequence);
 }
 
 inline quicly_error_t quicly_decode_path_status_frame(const uint8_t **src, const uint8_t *end, quicly_path_status_frame_t *frame)
 {
-    if ((frame->path_id = quicly_decodev(src, end)) == UINT64_MAX)
-        return QUICLY_TRANSPORT_ERROR_FRAME_ENCODING;
-    if ((frame->sequence = quicly_decodev(src, end)) == UINT64_MAX)
-        return QUICLY_TRANSPORT_ERROR_FRAME_ENCODING;
-    return 0;
+    return quicly_decode_2v_frame(src, end, &frame->path_id, &frame->sequence);
 }
 
 inline size_t quicly_path_abandon_frame_capacity(uint64_t path_id, uint64_t error_code)
 {
-    return quicly_encodev_capacity(QUICLY_FRAME_TYPE_PATH_ABANDON) + quicly_encodev_capacity(path_id) +
-           quicly_encodev_capacity(error_code);
+    return quicly_encode_2v_frame_capacity(QUICLY_FRAME_TYPE_PATH_ABANDON, path_id, error_code);
 }
 
 inline uint8_t *quicly_encode_path_abandon_frame(uint8_t *dst, uint64_t path_id, uint64_t error_code)
 {
-    dst = quicly_encodev(dst, QUICLY_FRAME_TYPE_PATH_ABANDON);
-    dst = quicly_encodev(dst, path_id);
-    dst = quicly_encodev(dst, error_code);
-    return dst;
+    return quicly_encode_2v_frame(dst, QUICLY_FRAME_TYPE_PATH_ABANDON, path_id, error_code);
 }
 
 inline quicly_error_t quicly_decode_path_abandon_frame(const uint8_t **src, const uint8_t *end, quicly_path_abandon_frame_t *frame)
 {
-    if ((frame->path_id = quicly_decodev(src, end)) == UINT64_MAX)
-        return QUICLY_TRANSPORT_ERROR_FRAME_ENCODING;
-    if ((frame->error_code = quicly_decodev(src, end)) == UINT64_MAX)
-        return QUICLY_TRANSPORT_ERROR_FRAME_ENCODING;
-    return 0;
+    return quicly_decode_2v_frame(src, end, &frame->path_id, &frame->error_code);
 }
 
 inline size_t quicly_path_new_connection_id_frame_capacity(uint64_t path_id, uint64_t sequence, uint64_t retire_prior_to,
                                                            uint8_t cid_len)
 {
-    return quicly_encodev_capacity(QUICLY_FRAME_TYPE_PATH_NEW_CONNECTION_ID) - 1 + quicly_encodev_capacity(path_id) +
+    return quicly_encode_1v_frame_capacity(QUICLY_FRAME_TYPE_PATH_NEW_CONNECTION_ID, path_id) - 1 +
            quicly_new_connection_id_frame_capacity(sequence, retire_prior_to, cid_len);
 }
 
@@ -802,16 +822,8 @@ inline uint8_t *quicly_encode_path_new_connection_id_frame(uint8_t *dst, uint64_
                                                            uint64_t retire_prior_to, const uint8_t *cid, uint8_t cid_len,
                                                            const uint8_t *stateless_reset_token)
 {
-    dst = quicly_encodev(dst, QUICLY_FRAME_TYPE_PATH_NEW_CONNECTION_ID);
-    dst = quicly_encodev(dst, path_id);
-    dst = quicly_encodev(dst, sequence);
-    dst = quicly_encodev(dst, retire_prior_to);
-    *dst++ = cid_len;
-    memcpy(dst, cid, cid_len);
-    dst += cid_len;
-    memcpy(dst, stateless_reset_token, QUICLY_STATELESS_RESET_TOKEN_LEN);
-    dst += QUICLY_STATELESS_RESET_TOKEN_LEN;
-    return dst;
+    dst = quicly_encode_1v_frame(dst, QUICLY_FRAME_TYPE_PATH_NEW_CONNECTION_ID, path_id);
+    return quicly_encode_new_connection_id_body(dst, sequence, retire_prior_to, cid, cid_len, stateless_reset_token);
 }
 
 inline quicly_error_t quicly_decode_path_new_connection_id_frame(const uint8_t **src, const uint8_t *end,
@@ -824,26 +836,18 @@ inline quicly_error_t quicly_decode_path_new_connection_id_frame(const uint8_t *
 
 inline size_t quicly_path_retire_connection_id_frame_capacity(uint64_t path_id, uint64_t sequence)
 {
-    return quicly_encodev_capacity(QUICLY_FRAME_TYPE_PATH_RETIRE_CONNECTION_ID) + quicly_encodev_capacity(path_id) +
-           quicly_encodev_capacity(sequence);
+    return quicly_encode_2v_frame_capacity(QUICLY_FRAME_TYPE_PATH_RETIRE_CONNECTION_ID, path_id, sequence);
 }
 
 inline uint8_t *quicly_encode_path_retire_connection_id_frame(uint8_t *dst, uint64_t path_id, uint64_t sequence)
 {
-    dst = quicly_encodev(dst, QUICLY_FRAME_TYPE_PATH_RETIRE_CONNECTION_ID);
-    dst = quicly_encodev(dst, path_id);
-    dst = quicly_encodev(dst, sequence);
-    return dst;
+    return quicly_encode_2v_frame(dst, QUICLY_FRAME_TYPE_PATH_RETIRE_CONNECTION_ID, path_id, sequence);
 }
 
 inline quicly_error_t quicly_decode_path_retire_connection_id_frame(const uint8_t **src, const uint8_t *end,
                                                                     quicly_path_retire_connection_id_frame_t *frame)
 {
-    if ((frame->path_id = quicly_decodev(src, end)) == UINT64_MAX)
-        return QUICLY_TRANSPORT_ERROR_FRAME_ENCODING;
-    if ((frame->sequence = quicly_decodev(src, end)) == UINT64_MAX)
-        return QUICLY_TRANSPORT_ERROR_FRAME_ENCODING;
-    return 0;
+    return quicly_decode_2v_frame(src, end, &frame->path_id, &frame->sequence);
 }
 
 inline uint8_t *quicly_encode_data_blocked_frame(uint8_t *dst, uint64_t offset)
@@ -909,15 +913,7 @@ inline uint8_t *quicly_encode_new_connection_id_frame(uint8_t *dst, uint64_t seq
                                                       uint8_t cid_len, const uint8_t *stateless_reset_token)
 {
     *dst++ = QUICLY_FRAME_TYPE_NEW_CONNECTION_ID;
-    dst = quicly_encodev(dst, sequence);
-    dst = quicly_encodev(dst, retire_prior_to);
-    *dst++ = cid_len;
-    memcpy(dst, cid, cid_len);
-    dst += cid_len;
-    memcpy(dst, stateless_reset_token, QUICLY_STATELESS_RESET_TOKEN_LEN);
-    dst += QUICLY_STATELESS_RESET_TOKEN_LEN;
-
-    return dst;
+    return quicly_encode_new_connection_id_body(dst, sequence, retire_prior_to, cid, cid_len, stateless_reset_token);
 }
 
 inline size_t quicly_retire_connection_id_frame_capacity(uint64_t sequence)

@@ -43,6 +43,14 @@ static void release_cid_tag(quicly_local_cid_set_t *set, uint8_t tag)
         set->_tag_alloc->in_use[tag / 64] &= ~((uint64_t)1 << (tag % 64));
 }
 
+static void reset_cid_slot(quicly_local_cid_t *slot)
+{
+    slot->state = QUICLY_LOCAL_CID_STATE_IDLE;
+    slot->cid_gen = 0;
+    slot->sequence = UINT64_MAX;
+    slot->cid_tag = QUICLY_MAX_PATH_ID;
+}
+
 static uint32_t max_cid_gen_for_encryptor(const quicly_cid_encryptor_t *encryptor)
 {
     if (encryptor == NULL || encryptor->cid_gen_bits == 0)
@@ -51,95 +59,69 @@ static uint32_t max_cid_gen_for_encryptor(const quicly_cid_encryptor_t *encrypto
     return (uint32_t)(((uint64_t)1 << bits) - 1);
 }
 
-static int ensure_recycle_ready(quicly_local_cid_set_t *set, quicly_local_cid_alloc_t *alloc, int *permanent)
+static int reserve_cid_tags(quicly_local_cid_set_t *set, size_t count, int commit, uint8_t *tag, uint32_t *gen, int *permanent)
 {
-    if (max_cid_gen_for_encryptor(set->_encryptor) == 0) {
+    if (permanent != NULL)
+        *permanent = 0;
+    quicly_local_cid_alloc_t *alloc = set->_tag_alloc;
+    if (alloc == NULL) {
+        if ((size_t)set->_local_next_cid_tag + count <= QUICLY_MAX_PATH_ID) {
+            if (commit) {
+                *tag = set->_local_next_cid_tag++;
+                *gen = 0;
+            }
+            return 1;
+        }
         if (permanent != NULL)
             *permanent = 1;
         return 0;
     }
     if (alloc->next_gen == NULL) {
-        if ((alloc->next_gen = malloc(QUICLY_MAX_PATH_ID * sizeof(*alloc->next_gen))) == NULL) {
-            if (permanent != NULL)
-                *permanent = 0;
-            return 0;
-        }
-        for (size_t i = 0; i < QUICLY_MAX_PATH_ID; ++i)
-            alloc->next_gen[i] = 1;
-    }
-    return 1;
-}
-
-static int alloc_cid_tag(quicly_local_cid_set_t *set, uint8_t *tag, uint32_t *gen)
-{
-    quicly_local_cid_alloc_t *alloc = set->_tag_alloc;
-    if (alloc == NULL) {
-        if (set->_local_next_cid_tag >= QUICLY_MAX_PATH_ID)
-            return 0;
-        *tag = set->_local_next_cid_tag++;
-        *gen = 0;
-        return 1;
-    }
-    if (alloc->next_gen == NULL) {
-        while (alloc->next_tag < QUICLY_MAX_PATH_ID) {
-            uint8_t cand = alloc->next_tag++;
-            if (!is_tag_in_use(alloc, cand)) {
-                mark_tag_in_use(alloc, cand);
-                *tag = cand;
-                *gen = 0;
+        size_t avail = 0;
+        for (size_t cand = alloc->next_tag; cand < QUICLY_MAX_PATH_ID; ++cand) {
+            if (!is_tag_in_use(alloc, (uint8_t)cand) && ++avail == count) {
+                if (commit) {
+                    alloc->next_tag = (uint8_t)(cand + 1);
+                    mark_tag_in_use(alloc, (uint8_t)cand);
+                    *tag = (uint8_t)cand;
+                    *gen = 0;
+                }
                 return 1;
             }
         }
+        if (commit)
+            alloc->next_tag = QUICLY_MAX_PATH_ID;
     }
-    if (!ensure_recycle_ready(set, alloc, NULL))
-        return 0;
     uint32_t max_gen = max_cid_gen_for_encryptor(set->_encryptor);
-    size_t start = alloc->next_tag % QUICLY_MAX_PATH_ID;
-    for (size_t step = 0; step < QUICLY_MAX_PATH_ID; ++step) {
-        uint8_t cand = (uint8_t)((start + step) % QUICLY_MAX_PATH_ID);
-        if (!is_tag_in_use(alloc, cand) && alloc->next_gen[cand] != 0 && alloc->next_gen[cand] <= max_gen) {
-            mark_tag_in_use(alloc, cand);
-            *tag = cand;
-            *gen = alloc->next_gen[cand];
-            alloc->next_gen[cand] = alloc->next_gen[cand] == max_gen ? 0 : alloc->next_gen[cand] + 1;
-            alloc->next_tag = (uint8_t)((cand + 1) % QUICLY_MAX_PATH_ID);
-            return 1;
-        }
-    }
-    return 0;
-}
-
-static int can_alloc_cid_tags(quicly_local_cid_set_t *set, size_t count, int *permanent)
-{
-    *permanent = 0;
-    quicly_local_cid_alloc_t *alloc = set->_tag_alloc;
-    if (alloc == NULL) {
-        if ((size_t)set->_local_next_cid_tag + count <= QUICLY_MAX_PATH_ID)
-            return 1;
-        *permanent = 1;
+    if (max_gen == 0) {
+        if (permanent != NULL)
+            *permanent = 1;
         return 0;
     }
     if (alloc->next_gen == NULL) {
-        size_t avail = 0;
-        for (size_t cand = alloc->next_tag; cand < QUICLY_MAX_PATH_ID && avail < count; ++cand) {
-            if (!is_tag_in_use(alloc, (uint8_t)cand))
-                ++avail;
-        }
-        if (avail >= count)
+        if ((alloc->next_gen = malloc(QUICLY_MAX_PATH_ID * sizeof(*alloc->next_gen))) == NULL)
+            return 0;
+        for (size_t i = 0; i < QUICLY_MAX_PATH_ID; ++i)
+            alloc->next_gen[i] = 1;
+    }
+    size_t avail = 0, unexhausted = 0, start = alloc->next_tag % QUICLY_MAX_PATH_ID;
+    for (size_t step = 0; step < QUICLY_MAX_PATH_ID; ++step) {
+        uint8_t cand = (uint8_t)((start + step) % QUICLY_MAX_PATH_ID);
+        if (alloc->next_gen[cand] == 0 || alloc->next_gen[cand] > max_gen)
+            continue;
+        ++unexhausted;
+        if (!is_tag_in_use(alloc, cand) && ++avail == count) {
+            if (commit) {
+                mark_tag_in_use(alloc, cand);
+                *tag = cand;
+                *gen = alloc->next_gen[cand];
+                alloc->next_gen[cand] = alloc->next_gen[cand] == max_gen ? 0 : alloc->next_gen[cand] + 1;
+                alloc->next_tag = (uint8_t)((cand + 1) % QUICLY_MAX_PATH_ID);
+            }
             return 1;
-    }
-    if (!ensure_recycle_ready(set, alloc, permanent))
-        return 0;
-    uint32_t max_gen = max_cid_gen_for_encryptor(set->_encryptor);
-    size_t avail = 0, unexhausted = 0;
-    for (size_t cand = 0; cand < QUICLY_MAX_PATH_ID; ++cand) {
-        if (alloc->next_gen[cand] != 0 && alloc->next_gen[cand] <= max_gen) {
-            ++unexhausted;
-            if (!is_tag_in_use(alloc, (uint8_t)cand) && ++avail >= count)
-                return 1;
         }
     }
-    if (unexhausted < count)
+    if (permanent != NULL && unexhausted < count)
         *permanent = 1;
     return 0;
 }
@@ -151,7 +133,7 @@ static int generate_cid(quicly_local_cid_set_t *set, size_t idx)
 {
     uint8_t tag;
     uint32_t gen;
-    if (set->_encryptor == NULL || !alloc_cid_tag(set, &tag, &gen))
+    if (set->_encryptor == NULL || !reserve_cid_tags(set, 1, 1, &tag, &gen, NULL))
         return 0;
 
     set->plaintext.path_id = tag;
@@ -223,19 +205,15 @@ void quicly_local_cid_init_set_shared(quicly_local_cid_set_t *set, quicly_cid_en
             set->cids[0].state =
                 QUICLY_LOCAL_CID_STATE_DELIVERED; /* no need to use NCID frames, the use delivers this CID to the remote peer */
         } else {
-            set->cids[0].state = QUICLY_LOCAL_CID_STATE_IDLE;
-            set->cids[0].sequence = UINT64_MAX;
-            set->cids[0].cid_tag = QUICLY_MAX_PATH_ID;
+            reset_cid_slot(&set->cids[0]);
         }
     } else {
         set->cids[0].state = QUICLY_LOCAL_CID_STATE_DELIVERED;
         set->cids[0].cid_tag = QUICLY_MAX_PATH_ID;
     }
 
-    for (size_t i = 1; i < PTLS_ELEMENTSOF(set->cids); i++) {
-        set->cids[i].sequence = UINT64_MAX;
-        set->cids[i].cid_tag = QUICLY_MAX_PATH_ID;
-    }
+    for (size_t i = 1; i < PTLS_ELEMENTSOF(set->cids); i++)
+        reset_cid_slot(&set->cids[i]);
 }
 
 void quicly_local_cid_init_set(quicly_local_cid_set_t *set, quicly_cid_encryptor_t *encryptor,
@@ -249,10 +227,7 @@ void quicly_local_cid_clear(quicly_local_cid_set_t *set)
     for (size_t i = 0; i < PTLS_ELEMENTSOF(set->cids); ++i) {
         if (set->cids[i].state != QUICLY_LOCAL_CID_STATE_IDLE) {
             release_cid_tag(set, set->cids[i].cid_tag);
-            set->cids[i].state = QUICLY_LOCAL_CID_STATE_IDLE;
-            set->cids[i].cid_gen = 0;
-            set->cids[i].sequence = UINT64_MAX;
-            set->cids[i].cid_tag = QUICLY_MAX_PATH_ID;
+            reset_cid_slot(&set->cids[i]);
         }
     }
 }
@@ -364,10 +339,7 @@ quicly_error_t quicly_local_cid_retire(quicly_local_cid_set_t *set, uint64_t seq
 
     /* retire given CID */
     release_cid_tag(set, set->cids[retired_at].cid_tag);
-    set->cids[retired_at].state = QUICLY_LOCAL_CID_STATE_IDLE;
-    set->cids[retired_at].cid_gen = 0;
-    set->cids[retired_at].sequence = UINT64_MAX;
-    set->cids[retired_at].cid_tag = QUICLY_MAX_PATH_ID;
+    reset_cid_slot(&set->cids[retired_at]);
 
     /* move following PENDING CIDs to front */
     for (size_t i = retired_at + 1; i < PTLS_ELEMENTSOF(set->cids); i++) {
@@ -424,7 +396,7 @@ int quicly_local_cid_rotate(quicly_local_cid_set_t *set, int *exhausted)
 
     /* All paths use the same tag space. Ensure that every replacement can be issued before retiring any CID. */
     int permanent_exhaustion;
-    if (!can_alloc_cid_tags(set, num_cids, &permanent_exhaustion)) {
+    if (!reserve_cid_tags(set, num_cids, 0, NULL, NULL, &permanent_exhaustion)) {
         if (permanent_exhaustion)
             set->key_generation = new_key_generation;
         *exhausted = 1;
