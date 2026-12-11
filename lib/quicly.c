@@ -188,9 +188,7 @@ struct st_quicly_application_space_t {
                 ptls_cipher_context_t *zero_rtt, *one_rtt;
             } header_protection;
             ptls_aead_context_t *aead[2]; /* 0-RTT uses aead[1], 1-RTT uses aead[key_phase] */
-            ptls_aead_context_t *next_aead;
             uint8_t secret[PTLS_MAX_DIGEST_SIZE];
-            uint8_t next_secret[PTLS_MAX_DIGEST_SIZE];
             struct {
                 uint64_t prepared;
                 uint64_t decrypted;
@@ -281,18 +279,6 @@ struct st_quicly_conn_path_t {
     uint32_t path_id;
 };
 
-typedef struct st_quicly_datagram_entry_t {
-    ptls_iovec_t payload;
-    uint8_t consumed;
-} quicly_datagram_entry_t;
-
-typedef struct st_quicly_datagram_queue_t {
-    quicly_datagram_entry_t *entries;
-    size_t count;
-    size_t head;
-    size_t capacity;
-} quicly_datagram_queue_t;
-
 typedef struct st_quicly_path_recovery_t {
     struct st_quicly_path_space_t *path_space;
     /* ingress PN space for 1-RTT application epoch */
@@ -316,7 +302,6 @@ typedef struct st_quicly_path_recovery_t {
     double last_retransmittable_sent_at;
     /* last serviced recovery timer, including attempts without an eligible socket or output credit */
     double last_recovery_at;
-    quicly_datagram_queue_t datagram_frame_payloads;
     struct {
         int64_t probing_started_at;
         enum en_quicly_ecn_state { QUICLY_ECN_OFF, QUICLY_ECN_ON, QUICLY_ECN_PROBING } state;
@@ -413,7 +398,6 @@ struct st_quicly_conn_t {
     quicly_address_t peer_handshake_address;
     quicly_address_t local_handshake_address;
     quicly_local_cid_alloc_t cid_tag_alloc;
-    uint8_t local_cid_limit;
     uint8_t local_multipath_enabled : 1;
     uint16_t local_cid_path_map_capacity;
     struct st_quicly_local_cid_map_entry_t *local_cid_path_map;
@@ -559,7 +543,13 @@ struct st_quicly_conn_t {
          */
         uint8_t alt_ctx;
         quicly_path_space_t *sending_ps;
-        quicly_datagram_queue_t datagram_frame_payloads;
+        /**
+         * payload of DATAGRAM frames to be sent
+         */
+        struct {
+            ptls_iovec_t payloads[10];
+            size_t count;
+        } datagram_frame_payloads;
     } egress;
     /**
      * close reason
@@ -886,8 +876,8 @@ static quicly_error_t reject_path_for_resource_limit(quicly_conn_t *conn, uint32
     quicly_error_t ret = mark_path_id_abandoned(conn, path_id);
     if (ret != 0)
         return ret;
-    if ((ret = enqueue_retired_path_abandon(conn, path_id, QUICLY_PATH_ABANDON_ERROR_RESOURCE_LIMIT,
-                                            QUICLY_SENDER_STATE_SEND)) != 0) {
+    if ((ret = enqueue_retired_path_abandon(conn, path_id, QUICLY_PATH_ABANDON_ERROR_RESOURCE_LIMIT, QUICLY_SENDER_STATE_SEND)) !=
+        0) {
         quicly_ranges_subtract(&conn->abandoned_paths, path_id, (uint64_t)path_id + 1);
         return ret;
     }
@@ -1076,98 +1066,13 @@ static void dispose_cipher(struct st_quicly_cipher_context_t *ctx)
     ptls_cipher_free(ctx->header_protection);
 }
 
-static void clear_datagram_queue(quicly_datagram_queue_t *q)
+static void clear_datagram_frame_payloads(quicly_conn_t *conn)
 {
-    if (q->entries != NULL) {
-        for (size_t i = 0; i != q->count; ++i) {
-            size_t idx = (q->head + i) % q->capacity;
-            if (q->entries[idx].payload.len != 0)
-                free(q->entries[idx].payload.base);
-        }
-        free(q->entries);
-        q->entries = NULL;
+    for (size_t i = 0; i != conn->egress.datagram_frame_payloads.count; ++i) {
+        free(conn->egress.datagram_frame_payloads.payloads[i].base);
+        conn->egress.datagram_frame_payloads.payloads[i] = ptls_iovec_init(NULL, 0);
     }
-    q->count = 0;
-    q->head = 0;
-    q->capacity = 0;
-}
-
-static void consume_marked_datagrams(quicly_datagram_queue_t *q)
-{
-    size_t kept = 0;
-    for (size_t i = 0; i != q->count; ++i) {
-        size_t src = (q->head + i) % q->capacity;
-        if (q->entries[src].consumed) {
-            if (q->entries[src].payload.len != 0)
-                free(q->entries[src].payload.base);
-            q->entries[src] = (quicly_datagram_entry_t){0};
-        } else {
-            size_t dst = (q->head + kept) % q->capacity;
-            if (dst != src) {
-                q->entries[dst] = q->entries[src];
-                q->entries[src] = (quicly_datagram_entry_t){0};
-            }
-            ++kept;
-        }
-    }
-    q->count = kept;
-    if (q->count == 0)
-        q->head = 0;
-}
-
-static void unmark_datagram_queue(quicly_datagram_queue_t *q)
-{
-    for (size_t i = 0; i != q->count; ++i)
-        q->entries[(q->head + i) % q->capacity].consumed = 0;
-}
-
-static size_t datagram_queue_limit(quicly_conn_t *conn)
-{
-    size_t limit = conn->super.ctx->max_datagram_frame_payloads;
-    return limit != 0 ? limit : QUICLY_DEFAULT_MAX_DATAGRAM_FRAME_PAYLOADS;
-}
-
-static size_t enqueue_datagram_queue(quicly_conn_t *conn, quicly_datagram_queue_t *q, ptls_iovec_t *datagrams, size_t num_datagrams)
-{
-    size_t limit = datagram_queue_limit(conn);
-    if (limit > SIZE_MAX / sizeof(q->entries[0]) || q->count >= limit || num_datagrams == 0)
-        return 0;
-    if (num_datagrams > limit - q->count)
-        num_datagrams = limit - q->count;
-
-    size_t needed = q->count + num_datagrams;
-    if (needed > q->capacity) {
-        size_t capacity = q->capacity != 0 ? q->capacity * 2 : 8;
-        while (capacity < needed)
-            capacity *= 2;
-        if (capacity > limit)
-            capacity = limit;
-        quicly_datagram_entry_t *entries = malloc(sizeof(*entries) * capacity);
-        if (entries != NULL) {
-            for (size_t i = 0; i != q->count; ++i)
-                entries[i] = q->entries[(q->head + i) % q->capacity];
-            free(q->entries);
-            q->entries = entries;
-            q->capacity = capacity;
-            q->head = 0;
-        }
-    }
-    size_t enqueued = 0;
-    for (size_t i = 0; i != num_datagrams; ++i) {
-        if (q->count == q->capacity)
-            break;
-        void *copied = (void *)"";
-        if (datagrams[i].len != 0) {
-            if (datagrams[i].base == NULL || (copied = malloc(datagrams[i].len)) == NULL)
-                break;
-            memcpy(copied, datagrams[i].base, datagrams[i].len);
-        }
-        size_t slot = (q->head + q->count) % q->capacity;
-        q->entries[slot] = (quicly_datagram_entry_t){.payload = ptls_iovec_init(copied, datagrams[i].len)};
-        ++q->count;
-        ++enqueued;
-    }
-    return enqueued;
+    conn->egress.datagram_frame_payloads.count = 0;
 }
 
 /**
@@ -1628,25 +1533,6 @@ void quicly_stream_sync_recvbuf(quicly_stream_t *stream, size_t shift_amount)
     release_ingress_credit(stream->conn, bytes_released);
     if (should_send_max_stream_data(stream))
         sched_stream_control(stream);
-}
-
-/* calculate the active_connection_id_limit we advertise and enforce locally */
-static size_t local_active_cid_limit(const quicly_context_t *ctx)
-{
-    PTLS_BUILD_ASSERT(QUICLY_LOCAL_ACTIVE_CONNECTION_ID_LIMIT >= QUICLY_MIN_ACTIVE_CONNECTION_ID_LIMIT);
-    PTLS_BUILD_ASSERT(QUICLY_LOCAL_ACTIVE_CONNECTION_ID_LIMIT <= UINT8_MAX);
-
-    uint64_t limit = ctx->transport_params.active_connection_id_limit;
-    if (limit == 0 || limit > QUICLY_LOCAL_ACTIVE_CONNECTION_ID_LIMIT)
-        return QUICLY_LOCAL_ACTIVE_CONNECTION_ID_LIMIT;
-    if (limit < QUICLY_MIN_ACTIVE_CONNECTION_ID_LIMIT)
-        return QUICLY_MIN_ACTIVE_CONNECTION_ID_LIMIT;
-    return (size_t)limit;
-}
-
-static inline size_t conn_local_active_cid_limit(const quicly_conn_t *conn)
-{
-    return conn->local_cid_limit != 0 ? conn->local_cid_limit : local_active_cid_limit(conn->super.ctx);
 }
 
 /**
@@ -2139,7 +2025,8 @@ static void update_send_alarm(quicly_conn_t *conn, int can_send_stream_data, qui
              * packet; i.e., when the detection causes a packet to be sent (see `do_allocate_frame`). Otherwise, the loss is
              * detected when the next ACK is processed. Outside of recovery, the alarm always respects time-threshold loss
              * detection. */
-            int use_loss_time = !in_recovery(conn->path_spaces[i]) || loss->sentmap.bytes_in_flight < (uint64_t)conn->path_spaces[i]->recovery->cc.cwnd +
+            int use_loss_time = !in_recovery(conn->path_spaces[i]) ||
+                                loss->sentmap.bytes_in_flight < (uint64_t)conn->path_spaces[i]->recovery->cc.cwnd +
                                                                     conn->path_spaces[i]->recovery->max_udp_payload_size;
             quicly_loss_update_alarm(loss, conn->stash.now,
                                      fmax(conn->path_spaces[i]->recovery->last_retransmittable_sent_at,
@@ -2158,27 +2045,10 @@ int quicly_has_pending_stream_data(quicly_conn_t *conn)
 static unsigned preferred_path_rank(quicly_conn_t *conn);
 static int application_path_can_send_data(quicly_conn_t *conn, size_t path_index, unsigned preferred_rank);
 
-static int path_has_sendable_datagrams(quicly_conn_t *conn, quicly_path_space_t *ps)
-{
-    struct st_quicly_conn_path_t *path = ps->addrs[0];
-    if (path == NULL || path->probe_only || path->abandoned || !path_is_validated(path))
-        return 0;
-    if (ps->recovery->datagram_frame_payloads.count != 0)
-        return 1;
-    if (conn->egress.datagram_frame_payloads.count == 0)
-        return 0;
-    if (!quicly_is_multipath(conn))
-        return 1;
-    size_t slot = find_path_space_slot(conn, ps);
-    return slot != SIZE_MAX && application_path_can_send_data(conn, slot, preferred_path_rank(conn));
-}
-
 static void update_ratemeter(quicly_conn_t *conn, quicly_path_space_t *ps, int has_sendable_data, int sendbuf_full,
                              int pacer_limited)
 {
-    /* queued DATAGRAMs waiting for CC credit also count as sendable work for CUBIC */
-    has_sendable_data =
-        (has_sendable_data || path_has_sendable_datagrams(conn, ps)) && conn->super.remote.address_validation.validated;
+    has_sendable_data = has_sendable_data && conn->super.remote.address_validation.validated;
     int is_cwnd_limited = has_sendable_data && ps->recovery->loss.sentmap.bytes_in_flight >= ps->recovery->cc.cwnd,
         is_ratemeter_limited = has_sendable_data && (sendbuf_full || is_cwnd_limited || pacer_limited);
 
@@ -2225,7 +2095,7 @@ static void exit_cc_limited(quicly_conn_t *conn, quicly_path_space_t *ps, int ca
 {
     if (ps->recovery->cc_limited_end_pn != UINT64_MAX || ps->recovery->loss.sentmap.bytes_in_flight >= ps->recovery->cc.cwnd)
         return;
-    if (conn->super.remote.address_validation.validated && (can_send_stream_data || path_has_sendable_datagrams(conn, ps)))
+    if (conn->super.remote.address_validation.validated && can_send_stream_data)
         return;
     ps->recovery->cc_limited_end_pn = ps->recovery->packet_number;
 }
@@ -2252,7 +2122,7 @@ static void setup_next_send(quicly_conn_t *conn)
             can_send_stream_data &&
             (!is_mp || (ps->addrs[0] != NULL && !ps->addrs[0]->abandoned && !ps->addrs[0]->probe_only &&
                         path_is_validated(ps->addrs[0]) && application_path_can_send_data(conn, i, pref_rank)));
-        if (!path_can_send_stream && (!conn->super.remote.address_validation.validated || !path_has_sendable_datagrams(conn, ps)))
+        if (!path_can_send_stream)
             update_ratemeter(conn, ps, 0, 0, 0);
         exit_cc_limited(conn, ps, path_can_send_stream);
     }
@@ -2523,10 +2393,7 @@ static void free_application_space(struct st_quicly_application_space_t **space)
         DISPOSE_INGRESS(header_protection.one_rtt, ptls_cipher_free);
         DISPOSE_INGRESS(aead[0], ptls_aead_free);
         DISPOSE_INGRESS(aead[1], ptls_aead_free);
-        DISPOSE_INGRESS(next_aead, ptls_aead_free);
 #undef DISPOSE_INGRESS
-        ptls_clear_memory((*space)->cipher.ingress.secret, sizeof((*space)->cipher.ingress.secret));
-        ptls_clear_memory((*space)->cipher.ingress.next_secret, sizeof((*space)->cipher.ingress.next_secret));
         if ((*space)->cipher.egress.key.aead != NULL)
             dispose_cipher(&(*space)->cipher.egress.key);
         ptls_clear_memory((*space)->cipher.egress.secret, sizeof((*space)->cipher.egress.secret));
@@ -2845,14 +2712,12 @@ static quicly_error_t alloc_path_space(quicly_conn_t *conn, size_t path_index, u
             return map_ret;
         }
 
-        size_t cid_limit = conn_local_active_cid_limit(conn);
         for (size_t i = 0; i < PTLS_ELEMENTSOF(ps->remote_cid_set.cids); i++)
             ps->remote_cid_set.cids[i] = (quicly_remote_cid_t){
                 .state = QUICLY_REMOTE_CID_UNAVAILABLE,
-                .sequence = i < cid_limit ? i : UINT64_MAX,
+                .sequence = i,
             };
-        ps->remote_cid_set._largest_sequence_expected = cid_limit - 1;
-
+        ps->remote_cid_set._largest_sequence_expected = PTLS_ELEMENTSOF(ps->remote_cid_set.cids) - 1;
     }
 
     conn->path_spaces[path_index] = ps;
@@ -3053,7 +2918,6 @@ static void free_path_space(quicly_path_space_t *ps)
     if (recovery != NULL) {
         if (recovery->egress_aead != NULL)
             ptls_aead_free(recovery->egress_aead);
-        clear_datagram_queue(&recovery->datagram_frame_payloads);
         quicly_loss_dispose(&recovery->loss);
         free(recovery->pacer);
         /* Path 0's ingress PN space is embedded in the application crypto space. */
@@ -3257,7 +3121,6 @@ static quicly_error_t do_delete_path(quicly_conn_t *conn, size_t path_index)
             if (candidate != NULL)
                 abandon_path_address(conn, candidate);
         }
-        clear_datagram_queue(&path->path_space->recovery->datagram_frame_payloads);
         quicly_error_t ret = retire_all_remote_cids(conn, path->path_space);
         if (ret != 0)
             return ret;
@@ -3539,7 +3402,7 @@ void quicly_free(quicly_conn_t *conn)
     free_application_space(&conn->application);
 
     ptls_buffer_dispose(&conn->crypto.transport_params.buf);
-    clear_datagram_queue(&conn->egress.datagram_frame_payloads);
+    clear_datagram_frame_payloads(conn);
 
     /* connection teardown frees path spaces directly without retransmission callbacks */
     for (size_t i = 0; i < PTLS_ELEMENTSOF(conn->path_spaces); ++i) {
@@ -3786,17 +3649,9 @@ int quicly_encode_transport_parameter_list(ptls_buffer_t *buf, const quicly_tran
         PUSH_TP(buf, QUICLY_TRANSPORT_PARAMETER_ID_DISABLE_ACTIVE_MIGRATION, {});
     if (params->reset_stream_at)
         PUSH_TP(buf, QUICLY_TRANSPORT_PARAMETER_ID_RESET_STREAM_AT, {});
-    {
-        uint64_t active_cid_limit =
-            params->active_connection_id_limit != 0 ? params->active_connection_id_limit : QUICLY_LOCAL_ACTIVE_CONNECTION_ID_LIMIT;
-        if (active_cid_limit < QUICLY_MIN_ACTIVE_CONNECTION_ID_LIMIT) {
-            ret = PTLS_ERROR_LIBRARY;
-            goto Exit;
-        }
-        if (active_cid_limit != QUICLY_DEFAULT_ACTIVE_CONNECTION_ID_LIMIT)
-            PUSH_TP(buf, QUICLY_TRANSPORT_PARAMETER_ID_ACTIVE_CONNECTION_ID_LIMIT,
-                    { ptls_buffer_push_quicint(buf, active_cid_limit); });
-    }
+    if (QUICLY_LOCAL_ACTIVE_CONNECTION_ID_LIMIT != QUICLY_DEFAULT_ACTIVE_CONNECTION_ID_LIMIT)
+        PUSH_TP(buf, QUICLY_TRANSPORT_PARAMETER_ID_ACTIVE_CONNECTION_ID_LIMIT,
+                { ptls_buffer_push_quicint(buf, QUICLY_LOCAL_ACTIVE_CONNECTION_ID_LIMIT); });
     if (params->max_datagram_frame_size != 0)
         PUSH_TP(buf, QUICLY_TRANSPORT_PARAMETER_ID_MAX_DATAGRAM_FRAME_SIZE,
                 { ptls_buffer_push_quicint(buf, params->max_datagram_frame_size); });
@@ -4149,22 +4004,8 @@ static quicly_conn_t *create_connection(quicly_context_t *ctx, uint32_t protocol
     quicly_local_cid_init_set_shared(&ps->local_cid_set, ctx->cid_encryptor, local_cid, &conn->cid_tag_alloc, 0);
     conn->super.local.cid_set.plaintext = ps->local_cid_set.plaintext;
     conn->super.local.long_header_src_cid = ps->local_cid_set.cids[0].cid;
-    {
-        ptls_iovec_t remote_cid_val;
-        uint8_t remote_cid_buf[QUICLY_MIN_INITIAL_DCID_LEN];
-        if (remote_cid == NULL) {
-            ctx->tls->random_bytes(remote_cid_buf, sizeof(remote_cid_buf));
-            remote_cid_val = ptls_iovec_init(remote_cid_buf, sizeof(remote_cid_buf));
-            remote_cid = &remote_cid_val;
-        }
-        size_t cid_limit = local_active_cid_limit(ctx);
-        conn->local_cid_limit = (uint8_t)cid_limit;
-        quicly_remote_cid_init_set(&ps->remote_cid_set, remote_cid, ctx->tls->random_bytes);
-        ps->remote_cid_set._largest_sequence_expected = cid_limit - 1;
-        ps->next_expected_cid_seq = ps->remote_cid_set.cids[0].cid.len != 0 ? 1 : 0;
-        for (size_t i = cid_limit; i < PTLS_ELEMENTSOF(ps->remote_cid_set.cids); ++i)
-            ps->remote_cid_set.cids[i].sequence = UINT64_MAX;
-    }
+    quicly_remote_cid_init_set(&ps->remote_cid_set, remote_cid, ctx->tls->random_bytes);
+    ps->next_expected_cid_seq = ps->remote_cid_set.cids[0].cid.len != 0 ? 1 : 0;
     assert(get_path(conn, 0)->dcid == 0 && ps->remote_cid_set.cids[0].sequence == 0 &&
            ps->remote_cid_set.cids[0].state == QUICLY_REMOTE_CID_IN_USE && "paths[0].dcid uses cids[0]");
     conn->super.state = QUICLY_STATE_FIRSTFLIGHT;
@@ -4300,9 +4141,7 @@ static int client_collected_extensions(ptls_t *tls, ptls_handshake_properties_t 
         ZERORTT_VALIDATE(max_stream_data.uni);
         ZERORTT_VALIDATE(max_streams_bidi);
         ZERORTT_VALIDATE(max_streams_uni);
-        ZERORTT_VALIDATE(active_connection_id_limit);
         ZERORTT_VALIDATE(reset_stream_at);
-        ZERORTT_VALIDATE(max_datagram_frame_size);
 #undef ZERORTT_VALIDATE
     }
 
@@ -4380,7 +4219,6 @@ quicly_error_t quicly_connect(quicly_conn_t **_conn, quicly_context_t *ctx, cons
     ptls_buffer_init(&conn->crypto.transport_params.buf, "", 0);
     {
         quicly_transport_parameters_t local_params = conn->super.ctx->transport_params;
-        local_params.active_connection_id_limit = conn_local_active_cid_limit(conn);
         /* RFC 10069 section 2.1 forbids advertising initial_max_path_id when either endpoint uses zero-length CIDs */
         if (version_is_draft(conn->super.version) || conn->path_spaces[0]->local_cid_set.cids[0].cid.len == 0 ||
             server_cid->len == 0) {
@@ -4429,7 +4267,6 @@ quicly_error_t quicly_connect(quicly_conn_t **_conn, quicly_context_t *ctx, cons
         APPLY(max_streams_bidi);
         APPLY(max_streams_uni);
         APPLY(reset_stream_at);
-        APPLY(max_datagram_frame_size);
 #undef APPLY
         if ((ret = apply_remote_transport_params(conn)) != 0)
             goto Exit;
@@ -4509,7 +4346,6 @@ static int server_collected_extensions(ptls_t *tls, ptls_handshake_properties_t 
     assert(ps->local_cid_set.cids[0].sequence == 0 && "make sure that local_cid is in expected state before sending SRT");
     {
         quicly_transport_parameters_t local_params = conn->super.ctx->transport_params;
-        local_params.active_connection_id_limit = conn_local_active_cid_limit(conn);
         /* RFC 10069 section 2.1 forbids advertising initial_max_path_id when either endpoint uses zero-length CIDs */
         if (version_is_draft(conn->super.version) || ps->remote_cid_set.cids[0].cid.len == 0 ||
             ps->local_cid_set.cids[0].cid.len == 0) {
@@ -4590,48 +4426,18 @@ static int aead_decrypt_1rtt(void *ctx, uint64_t pn, quicly_decoded_packet_t *pa
     size_t aead_index = (packet->octets.base[0] & QUICLY_KEY_PHASE_BIT) != 0;
     int ret;
 
-    /* try existing 1-RTT key when available (slot 1 may still hold the 0-RTT key) */
-    if (space->cipher.ingress.aead[aead_index] != NULL &&
-        !(aead_index == 1 && space->cipher.ingress.header_protection.zero_rtt != NULL)) {
-        ptls_aead_context_t *aead = space->cipher.ingress.aead[aead_index];
-        if ((*ptlen = aead_decrypt_core(aead, pn, packet, aead_off)) == SIZE_MAX) {
-            if (!(space->cipher.ingress.key_phase.decrypted == space->cipher.ingress.key_phase.prepared &&
-                  space->cipher.ingress.key_phase.decrypted % 2 != aead_index))
-                return QUICLY_ERROR_PACKET_IGNORED;
-            /* revert CTR payload in-place before testing next key phase */
-            aead_decrypt_core(aead, pn, packet, aead_off);
+    /* prepare key, when not available (yet) */
+    if (space->cipher.ingress.aead[aead_index] == NULL) {
+    Retry_1RTT: {
+        /* Replace the AEAD key at the alternative slot (note: decryption key slots are shared by 0-RTT and 1-RTT), at the same time
+         * dropping 0-RTT header protection key. */
+        if (conn->application->cipher.ingress.header_protection.zero_rtt != NULL) {
+            ptls_cipher_free(conn->application->cipher.ingress.header_protection.zero_rtt);
+            conn->application->cipher.ingress.header_protection.zero_rtt = NULL;
         }
-    } else {
-        *ptlen = SIZE_MAX;
-    }
-
-    /* stage and cache candidate key update without mutating retained keys until authentication succeeds */
-    if (*ptlen == SIZE_MAX) {
         ptls_cipher_suite_t *cipher = ptls_get_cipher(conn->crypto.tls);
-
-        if (space->cipher.ingress.next_aead == NULL) {
-            if ((ret = ptls_hkdf_expand_label(cipher->hash, space->cipher.ingress.next_secret, cipher->hash->digest_size,
-                                              ptls_iovec_init(space->cipher.ingress.secret, cipher->hash->digest_size), "quic ku",
-                                              ptls_iovec_init(NULL, 0), NULL)) != 0)
-                return ret;
-            if ((ret = setup_cipher(conn, QUICLY_EPOCH_1RTT, 0, NULL, &space->cipher.ingress.next_aead, cipher->aead, cipher->hash,
-                                    space->cipher.ingress.next_secret)) != 0) {
-                ptls_clear_memory(space->cipher.ingress.next_secret, sizeof(space->cipher.ingress.next_secret));
-                return ret;
-            }
-        }
-        if ((*ptlen = aead_decrypt_core(space->cipher.ingress.next_aead, pn, packet, aead_off)) == SIZE_MAX)
-            return QUICLY_ERROR_PACKET_IGNORED;
-        if (space->cipher.ingress.header_protection.zero_rtt != NULL) {
-            ptls_cipher_free(space->cipher.ingress.header_protection.zero_rtt);
-            space->cipher.ingress.header_protection.zero_rtt = NULL;
-        }
-        if (space->cipher.ingress.aead[aead_index] != NULL)
-            ptls_aead_free(space->cipher.ingress.aead[aead_index]);
-        space->cipher.ingress.aead[aead_index] = space->cipher.ingress.next_aead;
-        space->cipher.ingress.next_aead = NULL;
-        memcpy(space->cipher.ingress.secret, space->cipher.ingress.next_secret, cipher->hash->digest_size);
-        ptls_clear_memory(space->cipher.ingress.next_secret, sizeof(space->cipher.ingress.next_secret));
+        if ((ret = update_1rtt_key(conn, cipher, 0, &space->cipher.ingress.aead[aead_index], space->cipher.ingress.secret)) != 0)
+            return ret;
         ++space->cipher.ingress.key_phase.prepared;
         QUICLY_PROBE(CRYPTO_RECEIVE_KEY_UPDATE_PREPARE, conn, conn->stash.now, space->cipher.ingress.key_phase.prepared,
                      QUICLY_PROBE_HEXDUMP(space->cipher.ingress.secret, cipher->hash->digest_size));
@@ -4639,6 +4445,21 @@ static int aead_decrypt_1rtt(void *ctx, uint64_t pn, quicly_decoded_packet_t *pa
             PTLS_LOG_ELEMENT_NUMBER(phase, space->cipher.ingress.key_phase.prepared);
             PTLS_LOG_APPDATA_ELEMENT_HEXDUMP(secret, space->cipher.ingress.secret, cipher->hash->digest_size);
         });
+    }
+    }
+
+    /* decrypt */
+    ptls_aead_context_t *aead = space->cipher.ingress.aead[aead_index];
+    if ((*ptlen = aead_decrypt_core(aead, pn, packet, aead_off)) == SIZE_MAX) {
+        /* retry with a new key, if possible */
+        if (space->cipher.ingress.key_phase.decrypted == space->cipher.ingress.key_phase.prepared &&
+            space->cipher.ingress.key_phase.decrypted % 2 != aead_index) {
+            /* reapply AEAD to revert payload to the encrypted form. This assumes that the cipher used in AEAD is CTR. */
+            aead_decrypt_core(aead, pn, packet, aead_off);
+            goto Retry_1RTT;
+        }
+        /* otherwise return failure */
+        return QUICLY_ERROR_PACKET_IGNORED;
     }
 
     /* update the confirmed key phase and also the egress key phase, if necessary */
@@ -5196,9 +5017,10 @@ static uint32_t calc_pacer_send_rate(quicly_path_space_t *ps)
     return quicly_pacer_calc_send_rate(multiplier, ps->recovery->cc.cwnd, ps->recovery->loss.rtt.smoothed);
 }
 
-static int should_send_datagram_queue(quicly_conn_t *conn, const quicly_datagram_queue_t *q)
+static int should_send_datagram_frame(quicly_conn_t *conn)
 {
-    return q->count != 0 && conn->application != NULL && conn->application->cipher.egress.key.aead != NULL;
+    return conn->egress.datagram_frame_payloads.count != 0 && conn->application != NULL &&
+           conn->application->cipher.egress.key.aead != NULL;
 }
 
 static inline uint64_t calc_amplification_limit_allowance(quicly_conn_t *conn, struct st_quicly_conn_path_t *path)
@@ -5457,98 +5279,12 @@ static quicly_cid_t *get_dcid(quicly_conn_t *conn, size_t path_index)
     return NULL;
 }
 
-static size_t path_max_datagram_frame_space(quicly_conn_t *conn, size_t path_index)
-{
-    struct st_quicly_conn_path_t *path = get_path(conn, path_index);
-    if (path == NULL || conn->application == NULL || conn->application->cipher.egress.key.aead == NULL)
-        return 0;
-    quicly_path_space_t *ps = path->path_space;
-    size_t dcid_len = conn->super.original_dcid.len;
-    if (path->dcid != UINT64_MAX) {
-        const quicly_cid_t *dcid = get_dcid(conn, path_index);
-        if (dcid != NULL)
-            dcid_len = dcid->len;
-    } else {
-        for (size_t i = 0; i < PTLS_ELEMENTSOF(ps->remote_cid_set.cids); ++i) {
-            if (ps->remote_cid_set.cids[i].state == QUICLY_REMOTE_CID_AVAILABLE ||
-                (ps->remote_cid_set.cids[i].state != QUICLY_REMOTE_CID_UNAVAILABLE && ps->remote_cid_set.cids[i].cid.len == 0)) {
-                dcid_len = ps->remote_cid_set.cids[i].cid.len;
-                break;
-            }
-        }
-    }
-    size_t overhead = 1 + dcid_len + QUICLY_SEND_PN_SIZE + conn->application->cipher.egress.key.aead->algo->tag_size;
-    if (!conn->application->one_rtt_writable)
-        overhead +=
-            4 /* version */ + 1 /* dcid len */ + 1 /* scid len */ + conn->super.local.long_header_src_cid.len + 2 /* length */;
-    return ps->recovery->max_udp_payload_size > overhead ? ps->recovery->max_udp_payload_size - overhead : 0;
-}
-
-static size_t conn_max_datagram_frame_space(quicly_conn_t *conn)
-{
-    size_t best = 0;
-    size_t max_ps = quicly_is_multipath(conn) ? PTLS_ELEMENTSOF(conn->path_spaces) : 1;
-    for (size_t p = 0; p < max_ps; ++p) {
-        quicly_path_space_t *ps = conn->path_spaces[p];
-        if (ps == NULL || ps->addrs[0] == NULL || ps->addrs[0]->abandoned)
-            continue;
-        size_t space = path_max_datagram_frame_space(conn, p);
-        if (space > best)
-            best = space;
-    }
-    return best;
-}
-
-static unsigned preferred_datagram_rank(quicly_conn_t *conn, size_t required_space)
-{
-    unsigned rank = UINT_MAX;
-    for (size_t p = 0; p < PTLS_ELEMENTSOF(conn->path_spaces); ++p) {
-        quicly_path_space_t *ps = conn->path_spaces[p];
-        if (ps == NULL || ps->addrs[0] == NULL)
-            continue;
-        if (quicly_is_path_available(conn, p) && application_path_is_eligible(conn, p) &&
-            path_max_datagram_frame_space(conn, p) >= required_space && path_scheduling_rank(ps->addrs[0]) < rank)
-            rank = path_scheduling_rank(ps->addrs[0]);
-    }
-    return rank;
-}
-
 static uint64_t count_abandoned_path_ids(const quicly_conn_t *conn)
 {
     uint64_t total = 0;
     for (size_t i = 0; i < conn->abandoned_paths.num_ranges; ++i)
         total += conn->abandoned_paths.ranges[i].end - conn->abandoned_paths.ranges[i].start;
     return total;
-}
-
-static int unbound_datagram_ready_on_path(quicly_conn_t *conn, size_t path_index, unsigned preferred_rank, int can_send_data)
-{
-    const quicly_datagram_queue_t *q = &conn->egress.datagram_frame_payloads;
-    if (!should_send_datagram_queue(conn, q))
-        return 0;
-    size_t max_conn = conn_max_datagram_frame_space(conn);
-    size_t path_space = path_max_datagram_frame_space(conn, path_index);
-    if (can_send_data < 0)
-        can_send_data = application_path_can_send_data(conn, path_index, preferred_rank);
-    struct st_quicly_conn_path_t *path = get_path(conn, path_index);
-    if (conn->super.state >= QUICLY_STATE_CLOSING || path == NULL || path->abandoned || path->path_space->abandon_deferred)
-        return 0;
-    int use_policy = has_application_data_policy(conn) || !quicly_is_multipath(conn);
-    unsigned path_rank = use_policy ? 0 : path_scheduling_rank(path);
-    for (size_t i = 0; i != q->count; ++i) {
-        size_t slot = (q->head + i) % q->capacity;
-        size_t req = quicly_datagram_frame_capacity(q->entries[slot].payload);
-        if (req > conn->super.remote.transport_params.max_datagram_frame_size || req > max_conn) {
-            if (can_send_data)
-                return 1;
-            continue;
-        }
-        if (req > path_space)
-            continue;
-        if (use_policy ? can_send_data : (path_rank == preferred_datagram_rank(conn, req)))
-            return 1;
-    }
-    return 0;
 }
 
 int64_t quicly_get_first_timeout(quicly_conn_t *conn)
@@ -5577,10 +5313,11 @@ Restart:
         struct st_quicly_conn_path_t *path = ps->addrs[0];
         uint64_t allowance = path_has_usable_dcid(path) ? calc_amplification_limit_allowance(conn, path) : 0;
         if (allowance != 0) {
+            if (!path->probe_only && should_send_datagram_frame(conn))
+                return 0;
             int64_t pacer_at = pacer_can_send_at(ps);
             if (pacer_at < at && !path->probe_only && ps->recovery->cc.cwnd > ps->recovery->loss.sentmap.bytes_in_flight &&
-                (path_has_pending_control(conn, 0) || should_send_datagram_queue(conn, &ps->recovery->datagram_frame_payloads) ||
-                 should_send_datagram_queue(conn, &conn->egress.datagram_frame_payloads) || scheduler_can_send(conn)))
+                (path_has_pending_control(conn, 0) || scheduler_can_send(conn)))
                 at = pacer_at;
             if (ps->recovery->loss.alarm_at < at && !is_point5rtt_with_no_handshake_data_to_send(conn))
                 at = ps->recovery->loss.alarm_at;
@@ -5660,14 +5397,14 @@ Restart:
             if (path->probe_only || !path_is_validated(path))
                 continue;
             int can_send_data = -1;
-            int has_work = path_has_pending_control(conn, i) ||
-                           should_send_datagram_queue(conn, &ps->recovery->datagram_frame_payloads);
-            if (!has_work && should_send_datagram_queue(conn, &conn->egress.datagram_frame_payloads)) {
+            if (should_send_datagram_frame(conn)) {
                 can_send_data = application_path_can_send_data(conn, i, preferred_rank);
                 if (conn->super.state >= QUICLY_STATE_CLOSING || count_abandoned_path_ids(conn) != abandoned_before)
                     goto Restart;
-                has_work = unbound_datagram_ready_on_path(conn, i, preferred_rank, can_send_data);
+                if (can_send_data)
+                    return 0;
             }
+            int has_work = path_has_pending_control(conn, i);
             if (!has_work) {
                 if (scheduler_ready == -1)
                     scheduler_ready = scheduler_can_send(conn);
@@ -5746,7 +5483,7 @@ static int setup_path_dcid(quicly_conn_t *conn, size_t path_index)
 
 static void schedule_path_cids_blocked(quicly_conn_t *conn, quicly_path_space_t *ps)
 {
-    uint64_t sequence = ps->remote_cid_set._largest_sequence_expected + 1 - conn_local_active_cid_limit(conn);
+    uint64_t sequence = ps->remote_cid_set._largest_sequence_expected + 1 - QUICLY_LOCAL_ACTIVE_CONNECTION_ID_LIMIT;
     if (ps->next_expected_cid_seq > sequence)
         sequence = ps->next_expected_cid_seq;
 
@@ -6052,6 +5789,7 @@ static inline uint8_t *emit_cid(uint8_t *dst, const quicly_cid_t *cid)
 enum allocate_frame_type {
     ALLOCATE_FRAME_TYPE_NON_ACK_ELICITING,
     ALLOCATE_FRAME_TYPE_ACK_ELICITING,
+    ALLOCATE_FRAME_TYPE_ACK_ELICITING_NO_CC,
     ALLOCATE_FRAME_TYPE_PATH_VALIDATION,
 };
 
@@ -6142,6 +5880,8 @@ static quicly_error_t do_allocate_frame(quicly_conn_t *conn, quicly_send_context
         }
         /* note: send_window (ssize_t) can become negative; see doc-comment */
         if (frame_type == ALLOCATE_FRAME_TYPE_ACK_ELICITING && s->send_window <= 0)
+            return QUICLY_ERROR_SENDBUF_FULL;
+        if (frame_type == ALLOCATE_FRAME_TYPE_ACK_ELICITING_NO_CC && calc_amplification_limit_allowance(conn, path) == 0)
             return QUICLY_ERROR_SENDBUF_FULL;
         if (s->payload_buf.end - s->payload_buf.datagram < s->datagram_capacity)
             return QUICLY_ERROR_SENDBUF_FULL;
@@ -6237,7 +5977,7 @@ static quicly_error_t do_allocate_frame(quicly_conn_t *conn, quicly_send_context
     }
 
 TargetReady:
-    if (frame_type == ALLOCATE_FRAME_TYPE_ACK_ELICITING) {
+    if (frame_type == ALLOCATE_FRAME_TYPE_ACK_ELICITING || frame_type == ALLOCATE_FRAME_TYPE_ACK_ELICITING_NO_CC) {
         s->target.ack_eliciting = 1;
         if (get_send_path(conn, s) == ps->addrs[0])
             ps->recovery->last_retransmittable_sent_at = conn->stash.now_double;
@@ -7928,57 +7668,13 @@ static quicly_error_t service_path_loss_alarm(quicly_conn_t *conn, quicly_path_s
     return 0;
 }
 
-static quicly_error_t emit_datagram_queue(quicly_conn_t *conn, quicly_send_context_t *s, quicly_datagram_queue_t *q,
-                                          size_t *consumed, int is_unbound)
-{
-    quicly_error_t ret;
-    struct st_quicly_conn_path_t *path = get_send_path(conn, s);
-    quicly_path_space_t *ps = path->path_space;
-    size_t overhead = calc_packet_overhead(conn, s);
-    size_t max_pkt_space = ps->recovery->max_udp_payload_size > overhead ? ps->recovery->max_udp_payload_size - overhead : 0;
-    size_t max_conn_space = is_unbound ? conn_max_datagram_frame_space(conn) : max_pkt_space;
-    int check_rank = is_unbound && quicly_is_multipath(conn) && !has_application_data_policy(conn);
-    unsigned path_rank = check_rank ? path_scheduling_rank(path) : 0;
-    for (size_t i = 0; i != q->count; ++i) {
-        size_t slot = (q->head + i) % q->capacity;
-        quicly_datagram_entry_t *entry = q->entries + slot;
-        ptls_iovec_t *payload = &entry->payload;
-        size_t required_space = quicly_datagram_frame_capacity(*payload);
-        /* drop frames larger than what the peer accepts or what any path on the connection can carry (RFC 9221 Section 3) */
-        if (required_space > conn->super.remote.transport_params.max_datagram_frame_size || required_space > max_conn_space) {
-            entry->consumed = 1;
-            ++*consumed;
-            continue;
-        }
-        /* skip unbound frames that need a larger-MTU path or prefer a higher-priority available path */
-        if (required_space > max_pkt_space || (check_rank && path_rank > preferred_datagram_rank(conn, required_space)))
-            continue;
-        if ((ret = do_allocate_frame(conn, s, required_space, ALLOCATE_FRAME_TYPE_ACK_ELICITING)) != 0)
-            return ret;
-        if (s->dst_end - s->dst < required_space) {
-            if (s->dst == s->dst_payload_from)
-                *s->dst++ = QUICLY_FRAME_TYPE_PADDING;
-            entry->consumed = 1;
-            ++*consumed;
-            continue;
-        }
-        s->dst = quicly_encode_datagram_frame(s->dst, *payload);
-        ++conn->super.stats.num_frames_sent.datagram;
-        QUICLY_PROBE(DATAGRAM_SEND, conn, conn->stash.now, payload->base, payload->len);
-        QUICLY_LOG_CONN(datagram_send, conn, { PTLS_LOG_APPDATA_ELEMENT_HEXDUMP(payload, payload->base, payload->len); });
-        entry->consumed = 1;
-        ++*consumed;
-    }
-    return 0;
-}
-
 static quicly_error_t do_send(quicly_conn_t *conn, quicly_send_context_t *s)
 {
-    int restrict_sending = 0, ack_only = 0;
+    int restrict_sending = 0, ack_only = 0, clear_datagrams = 0;
     int validation_only = !path_can_send_packet(conn, s->path_index);
     struct st_quicly_conn_path_t *path = get_send_path(conn, s);
     quicly_path_space_t *send_ps = path->path_space;
-    size_t min_packets_to_send = 0, orig_bytes_inflight = 0, path_dgrams_consumed = 0, conn_dgrams_consumed = 0;
+    size_t min_packets_to_send = 0, orig_bytes_inflight = 0;
     quicly_error_t ret = 0;
 
     assert(conn->egress.sending_ps == NULL);
@@ -7992,8 +7688,8 @@ static quicly_error_t do_send(quicly_conn_t *conn, quicly_send_context_t *s)
     /* disable ECN if zero packets were acked in the first 3 PTOs after probing began */
     if (send_ps->recovery->ecn.state == QUICLY_ECN_PROBING && send_ps->recovery->ecn.probing_started_at != INT64_MAX &&
         send_ps->recovery->ecn.probing_started_at + 3 * quicly_rtt_get_pto(&send_ps->recovery->loss.rtt,
-                                                                 conn->super.remote.transport_params.max_ack_delay,
-                                                                 send_ps->recovery->loss.conf->min_pto) <
+                                                                           conn->super.remote.transport_params.max_ack_delay,
+                                                                           send_ps->recovery->loss.conf->min_pto) <
             conn->stash.now) {
         update_ecn_state(conn, send_ps, QUICLY_ECN_OFF);
         /* TODO reset CC? */
@@ -8106,22 +7802,35 @@ static quicly_error_t do_send(quicly_conn_t *conn, quicly_send_context_t *s)
                         goto Exit;
                 }
             }
-            if (!ack_only) {
-                /* emit per-path DATAGRAMs first, then connection-wide DATAGRAMs on allowed paths */
-                if (!s->maintenance_only) {
-                    if (should_send_datagram_queue(conn, &send_ps->recovery->datagram_frame_payloads) &&
-                        (ret = emit_datagram_queue(conn, s, &send_ps->recovery->datagram_frame_payloads, &path_dgrams_consumed,
-                                                   0)) != 0)
+            /* DATAGRAM frame. Notes regarding current implementation:
+             * * Not limited by CC, nor the bytes counted by CC.
+             * * Does not notify the application that the frame was dropped internally. */
+            if (!s->maintenance_only && !s->suppress_streams && should_send_datagram_frame(conn)) {
+                clear_datagrams = 1;
+                size_t overhead = calc_packet_overhead(conn, s);
+                size_t max_pkt_space =
+                    send_ps->recovery->max_udp_payload_size > overhead ? send_ps->recovery->max_udp_payload_size - overhead : 0;
+                for (size_t i = 0; i != conn->egress.datagram_frame_payloads.count; ++i) {
+                    ptls_iovec_t *payload = conn->egress.datagram_frame_payloads.payloads + i;
+                    size_t required_space = quicly_datagram_frame_capacity(*payload);
+                    /* drop frames larger than what the peer accepts or what a packet on this path can carry (RFC 9221 Section 3) */
+                    if (required_space > conn->super.remote.transport_params.max_datagram_frame_size ||
+                        required_space > max_pkt_space)
+                        continue;
+                    if ((ret = do_allocate_frame(conn, s, required_space, ALLOCATE_FRAME_TYPE_ACK_ELICITING_NO_CC)) != 0)
                         goto Exit;
-                    unsigned dg_pref =
-                        quicly_is_multipath(conn) && !has_application_data_policy(conn) ? preferred_path_rank(conn) : 0;
-                    if ((!s->suppress_streams || unbound_datagram_ready_on_path(conn, s->path_index, dg_pref, -1)) &&
-                        should_send_datagram_queue(conn, &conn->egress.datagram_frame_payloads) &&
-                        (ret = emit_datagram_queue(conn, s, &conn->egress.datagram_frame_payloads, &conn_dgrams_consumed, 1)) != 0)
-                        goto Exit;
-                    if (conn->super.state >= QUICLY_STATE_CLOSING || send_ps->abandon_deferred || path->abandoned)
-                        goto Exit;
+                    if (s->dst_end - s->dst >= required_space) {
+                        s->dst = quicly_encode_datagram_frame(s->dst, *payload);
+                        ++conn->super.stats.num_frames_sent.datagram;
+                        QUICLY_PROBE(DATAGRAM_SEND, conn, conn->stash.now, payload->base, payload->len);
+                        QUICLY_LOG_CONN(datagram_send, conn,
+                                        { PTLS_LOG_APPDATA_ELEMENT_HEXDUMP(payload, payload->base, payload->len); });
+                    } else if (s->dst == s->dst_payload_from) {
+                        *s->dst++ = QUICLY_FRAME_TYPE_PADDING;
+                    }
                 }
+            }
+            if (!ack_only) {
                 if (min_packets_to_send != 0) {
                     if ((ret = do_allocate_frame(conn, s, 1, ALLOCATE_FRAME_TYPE_ACK_ELICITING)) != 0)
                         goto Exit;
@@ -8263,17 +7972,8 @@ Exit:
             s->target.full_size = 1;
         ret = commit_send_packet(conn, s, 0);
     }
-    if (ret == 0 || s->target.first_byte_at == NULL) {
-        if (path_dgrams_consumed != 0)
-            consume_marked_datagrams(&send_ps->recovery->datagram_frame_payloads);
-        if (conn_dgrams_consumed != 0)
-            consume_marked_datagrams(&conn->egress.datagram_frame_payloads);
-    } else {
-        if (path_dgrams_consumed != 0)
-            unmark_datagram_queue(&send_ps->recovery->datagram_frame_payloads);
-        if (conn_dgrams_consumed != 0)
-            unmark_datagram_queue(&conn->egress.datagram_frame_payloads);
-    }
+    if (clear_datagrams && (ret == 0 || s->target.first_byte_at == NULL))
+        clear_datagram_frame_payloads(conn);
     conn->egress.sending_ps = NULL;
     if (send_ps->abandon_deferred) {
         send_ps->abandon_deferred = 0;
@@ -8302,66 +8002,18 @@ Exit:
     return ret;
 }
 
-void quicly_send_datagram_frames_path(quicly_conn_t *conn, size_t path_index, ptls_iovec_t *datagrams, size_t num_datagrams)
-{
-    struct st_quicly_conn_path_t *path = get_path(conn, path_index);
-    if (num_datagrams == 0 || path == NULL || path != path->path_space->addrs[0] || path->abandoned ||
-        path->path_space->abandon_deferred)
-        return;
-    size_t enqueued = enqueue_datagram_queue(conn, &path->path_space->recovery->datagram_frame_payloads, datagrams, num_datagrams);
-    if (enqueued != 0 && !path->probe_only && path_is_validated(path) &&
-        path->path_space->recovery->loss.sentmap.bytes_in_flight >= path->path_space->recovery->cc.cwnd) {
-        lock_now(conn, 1);
-        update_ratemeter(conn, path->path_space, scheduler_can_send(conn), 0, 0);
-        unlock_now(conn);
-    }
-}
-
 void quicly_send_datagram_frames(quicly_conn_t *conn, ptls_iovec_t *datagrams, size_t num_datagrams)
 {
-    if (num_datagrams == 0)
-        return;
-    size_t enqueued = enqueue_datagram_queue(conn, &conn->egress.datagram_frame_payloads, datagrams, num_datagrams);
-    if (enqueued == 0)
-        return;
-    size_t max_ps = quicly_is_multipath(conn) ? QUICLY_MAX_PATH_SPACES : 1;
-    for (size_t i = 0; i < max_ps; ++i) {
-        quicly_path_space_t *ps = conn->path_spaces[i];
-        if (ps != NULL && ps->addrs[0] != NULL && !ps->addrs[0]->abandoned && !ps->abandon_deferred && !ps->addrs[0]->probe_only &&
-            path_is_validated(ps->addrs[0]) && ps->recovery->loss.sentmap.bytes_in_flight >= ps->recovery->cc.cwnd) {
-            lock_now(conn, 1);
-            update_ratemeter(conn, ps, scheduler_can_send(conn), 0, 0);
-            unlock_now(conn);
-        }
+    for (size_t i = 0; i != num_datagrams; ++i) {
+        if (conn->egress.datagram_frame_payloads.count == PTLS_ELEMENTSOF(conn->egress.datagram_frame_payloads.payloads))
+            break;
+        void *copied;
+        if ((copied = malloc(datagrams[i].len)) == NULL)
+            break;
+        memcpy(copied, datagrams[i].base, datagrams[i].len);
+        conn->egress.datagram_frame_payloads.payloads[conn->egress.datagram_frame_payloads.count++] =
+            ptls_iovec_init(copied, datagrams[i].len);
     }
-}
-
-size_t quicly_get_num_datagram_frames_path(quicly_conn_t *conn, size_t path_index)
-{
-    struct st_quicly_conn_path_t *path = get_path(conn, path_index);
-    if (path == NULL || path != path->path_space->addrs[0] || path->abandoned || path->path_space->abandon_deferred)
-        return 0;
-    return path->path_space->recovery->datagram_frame_payloads.count;
-}
-
-size_t quicly_get_max_datagram_frames_path(quicly_conn_t *conn, size_t path_index)
-{
-    struct st_quicly_conn_path_t *path = get_path(conn, path_index);
-    if (path == NULL || path != path->path_space->addrs[0] || path->abandoned || path->path_space->abandon_deferred)
-        return 0;
-    return datagram_queue_limit(conn);
-}
-
-int quicly_has_datagram_frames(quicly_conn_t *conn)
-{
-    if (conn->egress.datagram_frame_payloads.count > 0)
-        return 1;
-    for (size_t i = 0; i < PTLS_ELEMENTSOF(conn->path_spaces); ++i) {
-        if (conn->path_spaces[i] != NULL && conn->path_spaces[i]->recovery != NULL &&
-            conn->path_spaces[i]->recovery->datagram_frame_payloads.count > 0)
-            return 1;
-    }
-    return 0;
 }
 
 int quicly_set_cc(quicly_conn_t *conn, quicly_cc_type_t *cc)
@@ -8562,7 +8214,6 @@ static quicly_error_t send_path_maintenance(quicly_conn_t *conn, quicly_send_con
     return 0;
 }
 
-/* explicitly queued DATAGRAMs remain candidates even on non-preferred paths */
 static int builtin_path_has_work(quicly_conn_t *conn, size_t path_index, unsigned preferred_rank)
 {
     if (!quicly_is_path_available(conn, path_index))
@@ -8570,9 +8221,7 @@ static int builtin_path_has_work(quicly_conn_t *conn, size_t path_index, unsigne
     int can_send_data = application_path_can_send_data(conn, path_index, preferred_rank);
     if (conn->super.state >= QUICLY_STATE_CLOSING || !quicly_is_path_available(conn, path_index))
         return 0;
-    struct st_quicly_conn_path_t *path = get_path(conn, path_index);
-    return can_send_data || unbound_datagram_ready_on_path(conn, path_index, preferred_rank, can_send_data) ||
-           should_send_datagram_queue(conn, &path->path_space->recovery->datagram_frame_payloads);
+    return can_send_data;
 }
 
 static quicly_error_t default_path_scheduler_do_send(struct st_quicly_path_scheduler_t *sched, quicly_conn_t *conn,
@@ -8729,6 +8378,8 @@ quicly_error_t quicly_send(quicly_conn_t *conn, quicly_address_t *dest, quicly_a
 
     /* bail out if there's nothing scheduled to be sent */
     if (conn->stash.now < quicly_get_first_timeout(conn)) {
+        if (!quicly_is_multipath(conn) && !has_application_path_eligibility(conn) && !has_application_data_policy(conn))
+            clear_datagram_frame_payloads(conn);
         ret = 0;
         goto Exit;
     }
@@ -9463,9 +9114,8 @@ static quicly_error_t process_ack_frame_core(quicly_conn_t *conn, struct st_quic
     QUICLY_LOG_CONN(ack_delay_received, conn, { PTLS_LOG_ELEMENT_NUMBER(ack_delay, frame->ack_delay); });
 
     if (largest_newly_acked.pn != UINT64_MAX)
-        quicly_ratemeter_on_ack(&ack_ps->recovery->ratemeter, conn->stash.now_double,
-                                ack_ps->recovery->num_packets.bytes_acked, largest_newly_acked.pn,
-                                ack_ps->recovery->packet_number);
+        quicly_ratemeter_on_ack(&ack_ps->recovery->ratemeter, conn->stash.now_double, ack_ps->recovery->num_packets.bytes_acked,
+                                largest_newly_acked.pn, ack_ps->recovery->packet_number);
 
     /* ECN feedback is processed before the loss detection engine updates the largest acknowledged, and before OnPacketAckedCC, as
      * L4S feeds it to the marking estimator. */
@@ -10127,8 +9777,6 @@ static quicly_error_t handle_path_abandon_frame(quicly_conn_t *conn, struct st_q
     if (ps->addrs[0] != NULL)
         return do_delete_path(conn, ps_index);
 
-    if (ps->recovery != NULL)
-        clear_datagram_queue(&ps->recovery->datagram_frame_payloads);
     int has_any_addr = 0;
     for (size_t i = 1; i < PTLS_ELEMENTSOF(ps->addrs); ++i) {
         if (ps->addrs[i] != NULL) {
@@ -11816,7 +11464,7 @@ int quicly_build_session_ticket_auth_data(ptls_buffer_t *auth_data, const quicly
 
     ptls_buffer_push_block(auth_data, -1, {
         PUSH_TP(QUICLY_TRANSPORT_PARAMETER_ID_ACTIVE_CONNECTION_ID_LIMIT,
-                { ptls_buffer_push_quicint(auth_data, local_active_cid_limit(ctx)); });
+                { ptls_buffer_push_quicint(auth_data, ctx->transport_params.active_connection_id_limit); });
         PUSH_TP(QUICLY_TRANSPORT_PARAMETER_ID_INITIAL_MAX_DATA,
                 { ptls_buffer_push_quicint(auth_data, ctx->transport_params.max_data); });
         PUSH_TP(QUICLY_TRANSPORT_PARAMETER_ID_INITIAL_MAX_STREAM_DATA_BIDI_LOCAL,
@@ -11832,9 +11480,6 @@ int quicly_build_session_ticket_auth_data(ptls_buffer_t *auth_data, const quicly
         /* pushed only when advertised, so that tickets issued by servers that do not use the extension remain unaffected */
         if (ctx->transport_params.reset_stream_at)
             PUSH_TP(QUICLY_TRANSPORT_PARAMETER_ID_RESET_STREAM_AT, {});
-        if (ctx->transport_params.max_datagram_frame_size != 0)
-            PUSH_TP(QUICLY_TRANSPORT_PARAMETER_ID_MAX_DATAGRAM_FRAME_SIZE,
-                    { ptls_buffer_push_quicint(auth_data, ctx->transport_params.max_datagram_frame_size); });
     });
 
 #undef PUSH_TP

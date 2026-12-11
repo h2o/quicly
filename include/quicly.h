@@ -490,10 +490,6 @@ struct st_quicly_context_t {
          */
         uint8_t respect_app_limited : 1;
     } egress[1 + QUICLY_NUM_ALT_EGRESS];
-    /**
-     * maximum number of DATAGRAM frame payloads that can be queued per path (0 uses default)
-     */
-    size_t max_datagram_frame_payloads;
 };
 
 /**
@@ -1698,23 +1694,13 @@ static int quicly_stream_has_receive_side(int is_client, quicly_stream_id_t stre
  */
 static int quicly_stream_is_self_initiated(quicly_stream_t *stream);
 /**
- * queues QUIC DATAGRAM frames, subject to congestion control, pacing, and queue capacity; frames may be dropped on overflow or
- * oversized payload without retransmission. callers must still invoke `quicly_send`.
+ * Sends QUIC DATAGRAM frames. Some of the frames being provided may get dropped.
+ * Notes:
+ * * At the moment, emission of QUIC packets carrying DATAGRAM frames is not congestion controlled, but is subject to the
+ *   anti-amplification limit.
+ * * While the API is designed to look like synchronous, application still has to call `quicly_send` for the time being.
  */
 void quicly_send_datagram_frames(quicly_conn_t *conn, ptls_iovec_t *datagrams, size_t num_datagrams);
-/** returns the number of locally queued DATAGRAM frames on the path */
-size_t quicly_get_num_datagram_frames_path(quicly_conn_t *conn, size_t path_index);
-/** returns the maximum number of DATAGRAM frames that can be queued on the path */
-size_t quicly_get_max_datagram_frames_path(quicly_conn_t *conn, size_t path_index);
-/**
- * queues DATAGRAM frames on the specified path; honors explicit placement on backup paths while gating on eligibility,
- * validation, congestion, and pacing.
- */
-void quicly_send_datagram_frames_path(quicly_conn_t *conn, size_t path_index, ptls_iovec_t *datagrams, size_t num_datagrams);
-/**
- * returns whether any path has queued DATAGRAM frames
- */
-int quicly_has_datagram_frames(quicly_conn_t *conn);
 /**
  * Sets CC to the specified type. Returns a boolean indicating if the operation was successful.
  */
