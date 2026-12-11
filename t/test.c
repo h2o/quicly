@@ -24,7 +24,6 @@
 #include <stdlib.h>
 #include <openssl/bio.h>
 #include <openssl/crypto.h>
-#include <openssl/engine.h>
 #include <openssl/err.h>
 #include <openssl/pem.h>
 #if !defined(LIBRESSL_VERSION_NUMBER) && OPENSSL_VERSION_NUMBER >= 0x30000000L
@@ -101,6 +100,22 @@ quicly_context_t quic_ctx;
 quicly_stream_callbacks_t stream_callbacks = {
     on_destroy, quicly_streambuf_egress_shift, quicly_streambuf_egress_emit, on_egress_stop, on_ingress_receive, on_ingress_reset};
 size_t on_destroy_callcnt;
+
+static ptls_cipher_context_t *test_random_cipher;
+
+/* keep protocol-level random choices reproducible; cryptographic primitives are tested separately */
+static void test_random_bytes(void *buf, size_t len)
+{
+    static const uint8_t zeroes[64] = {0};
+
+    assert(test_random_cipher != NULL);
+    while (len != 0) {
+        size_t chunk = len < sizeof(zeroes) ? len : sizeof(zeroes);
+        ptls_cipher_encrypt(test_random_cipher, buf, zeroes, chunk);
+        buf = (uint8_t *)buf + chunk;
+        len -= chunk;
+    }
+}
 
 static void test_error_codes(void)
 {
@@ -206,7 +221,7 @@ static void test_egress_selection(void)
                           NULL) == 0);
         ok(quicly_get_alt_egress(conn) == alt);
         ok(get_egress_context(conn) == &ctx.egress[alt]);
-        ok((conn->egress.pacer != NULL) == (alt != 0 || ctx.egress[0].pacing));
+        ok((conn->path_spaces[0]->recovery->pacer != NULL) == (alt != 0 || ctx.egress[0].pacing));
         quicly_stats_t stats;
         ok(quicly_get_stats(conn, &stats) == 0);
         ok(stats.num_alt_egress == (alt != 0));
@@ -521,7 +536,39 @@ static void test_transport_parameters(void)
     ok(decoded.max_streams_uni == 0);
     ok(decoded.ack_delay_exponent == 10);
     ok(decoded.max_ack_delay == 25);
+    ok(decoded.active_connection_id_limit == QUICLY_DEFAULT_ACTIVE_CONNECTION_ID_LIMIT);
     ok(!decoded.disable_active_migration);
+
+    { /* zero initial_max_path_id still advertises multipath support */
+        static const uint8_t zero_path_limit[] = {QUICLY_TRANSPORT_PARAMETER_ID_INITIAL_MAX_PATH_ID, 1, 0};
+        memset(&decoded, 0x55, sizeof(decoded));
+        ok(quicly_decode_transport_parameter_list(&decoded, NULL, NULL, NULL, NULL, zero_path_limit,
+                                                  zero_path_limit + sizeof(zero_path_limit)) == 0);
+        ok(decoded.enable_multipath);
+        ok(decoded.initial_max_path_id == 0);
+
+        quicly_cid_t scid = {.len = 8};
+        quicly_transport_parameters_t over_limit = quicly_spec_context.transport_params;
+        over_limit.enable_multipath = 1;
+        over_limit.initial_max_path_id = QUICLY_MAX_PATH_ID + 1;
+        ptls_buffer_t over_buf;
+        ptls_buffer_init(&over_buf, "", 0);
+        ok(quicly_encode_transport_parameter_list(&over_buf, &over_limit, NULL, &scid, NULL, NULL, 0) == PTLS_ERROR_LIBRARY);
+        ptls_buffer_dispose(&over_buf);
+
+        /* peer limit > 255 decodes cleanly and is omitted when re-encoded for 0-RTT resumption */
+        static const uint8_t peer_256[] = {QUICLY_TRANSPORT_PARAMETER_ID_INITIAL_MAX_PATH_ID, 2, 0x41, 0x00};
+        quicly_transport_parameters_t peer_decoded, resumed_decoded;
+        ok(quicly_decode_transport_parameter_list(&peer_decoded, NULL, NULL, NULL, NULL, peer_256, peer_256 + sizeof(peer_256)) ==
+           0);
+        ok(peer_decoded.enable_multipath && peer_decoded.initial_max_path_id == 256);
+        ptls_buffer_init(&over_buf, "", 0);
+        ok(quicly_encode_transport_parameter_list(&over_buf, &peer_decoded, NULL, NULL, NULL, NULL, 0) == 0 && over_buf.off > 0);
+        ok(quicly_decode_transport_parameter_list(&resumed_decoded, NULL, NULL, NULL, NULL, over_buf.base,
+                                                  over_buf.base + over_buf.off) == 0);
+        ok(!resumed_decoded.enable_multipath && resumed_decoded.initial_max_path_id == 0);
+        ptls_buffer_dispose(&over_buf);
+    }
 
     static const uint8_t dup_bytes[] = {0x05, 0x04, 0x80, 0x10, 0x00, 0x00, 0x05, 0x04, 0x80, 0x10, 0x00, 0x00};
     memset(&decoded, 0x55, sizeof(decoded));
@@ -550,29 +597,36 @@ int buffer_is(ptls_buffer_t *buf, const char *s)
     return buf->off == strlen(s) && memcmp(buf->base, s, buf->off) == 0;
 }
 
-static size_t transmit_with_ecn(quicly_conn_t *src, quicly_conn_t *dst, uint8_t ecn)
+static size_t do_transmit(quicly_conn_t *src, quicly_conn_t *dst, uint8_t ecn, int use_wire_addrs, int drop_src_port)
 {
     quicly_address_t destaddr, srcaddr;
     struct iovec datagrams[32];
     uint8_t datagramsbuf[PTLS_ELEMENTSOF(datagrams) * quicly_get_context(src)->transport_params.max_udp_payload_size];
-    size_t num_datagrams, i;
+    size_t num_datagrams = PTLS_ELEMENTSOF(datagrams);
     quicly_decoded_packet_t decoded[PTLS_ELEMENTSOF(datagrams) * 2];
     quicly_error_t ret;
 
-    num_datagrams = PTLS_ELEMENTSOF(datagrams);
     ret = quicly_send(src, &destaddr, &srcaddr, datagrams, &num_datagrams, datagramsbuf, sizeof(datagramsbuf));
     ok(ret == 0);
 
     if (num_datagrams != 0) {
+        if (drop_src_port >= 0 && ntohs(srcaddr.sin.sin_port) == drop_src_port)
+            return 0;
         size_t num_packets = decode_packets(decoded, datagrams, num_datagrams);
-        for (i = 0; i != num_packets; ++i) {
+        for (size_t i = 0; i != num_packets; ++i) {
             decoded[i].ecn = ecn;
-            ret = quicly_receive(dst, NULL, &fake_address.sa, decoded + i);
+            ret = quicly_receive(dst, use_wire_addrs ? &destaddr.sa : NULL, use_wire_addrs ? &srcaddr.sa : &fake_address.sa,
+                                 decoded + i);
             ok(ret == 0 || ret == QUICLY_ERROR_PACKET_IGNORED);
         }
     }
 
     return num_datagrams;
+}
+
+static size_t transmit_with_ecn(quicly_conn_t *src, quicly_conn_t *dst, uint8_t ecn)
+{
+    return do_transmit(src, dst, ecn, 0, -1);
 }
 
 size_t transmit(quicly_conn_t *src, quicly_conn_t *dst)
@@ -1179,8 +1233,8 @@ static void test_ack_frequency(void)
     ok(server_stream != NULL);
 
     // Set some losses to trigger ack frequency path
-    server->egress.cc.num_loss_episodes = 5;
-    client->egress.cc.num_loss_episodes = 5;
+    server->path_spaces[0]->recovery->cc.num_loss_episodes = 5;
+    client->path_spaces[0]->recovery->cc.num_loss_episodes = 5;
 
     ok(server->application->super.reordering_threshold == 1);
     ok(client->application->super.reordering_threshold == 1);
@@ -1355,26 +1409,28 @@ static void test_cc_accel_context(void)
         quicly_conn_t *conn;
         ok(quicly_connect(&conn, &ctx, "example.com", &fake_address.sa, NULL, new_master_id(), ptls_iovec_init(NULL, 0), NULL, NULL,
                           NULL) == 0);
-        ok(conn->egress.cc.conf == &ctx.egress[0].cc && conn->egress.cc.conf->abba);
-        ok(conn->egress.cc.state.pico.abba.high.cwnd == 0);
+        ok(conn->path_spaces[0]->recovery->cc.conf == &ctx.egress[0].cc && conn->path_spaces[0]->recovery->cc.conf->abba);
+        ok(conn->path_spaces[0]->recovery->cc.state.pico.abba.high.cwnd == 0);
 
         /* Path promotion uses configured policy and discards the old path's measurements. */
         quicly_cc_conf_t stale_conf = ctx.egress[0].cc;
         stale_conf.abba = 0;
-        conn->egress.cc.conf = &stale_conf;
-        conn->egress.cc.state.pico.abba.high.cwnd = 100000;
-        quicly_rtt_update(&conn->egress.loss.rtt, 20, 0, conn->stash.now);
-        ok(quicly_rtt_get_floor(&conn->egress.loss.rtt) == 20);
-        ok(new_path(conn, 1, &fake_address.sa, NULL) == 0);
-        ok(promote_path(conn, 1) == 0);
-        ok(conn->egress.cc.conf == &ctx.egress[0].cc && conn->egress.cc.conf->abba);
-        ok(conn->egress.cc.type->cc_init == policies[i]);
-        ok(conn->egress.cc.state.pico.abba.high.cwnd == 0);
-        ok(conn->egress.loss.rtt.latest == 0);
-        ok(conn->egress.loss.rtt.floor.newest_sample_until == 0);
-        ok(quicly_rtt_get_floor(&conn->egress.loss.rtt) == 20); /* initial estimate inherited from the old path */
-        quicly_rtt_update(&conn->egress.loss.rtt, 80, 0, conn->stash.now);
-        ok(quicly_rtt_get_floor(&conn->egress.loss.rtt) == 80);
+        conn->path_spaces[0]->recovery->cc.conf = &stale_conf;
+        conn->path_spaces[0]->recovery->cc.state.pico.abba.high.cwnd = 100000;
+        quicly_rtt_update(&conn->path_spaces[0]->recovery->loss.rtt, 20, 0, conn->stash.now);
+        ok(quicly_rtt_get_floor(&conn->path_spaces[0]->recovery->loss.rtt) == 20);
+        size_t candidate = encode_flat_path_index(0, 1);
+        ok(new_path(conn, candidate, 0, &fake_address.sa, NULL) == 0);
+        ok(promote_path(conn, candidate) == 0);
+        ok(conn->path_spaces[0]->recovery->cc.conf == &ctx.egress[0].cc && conn->path_spaces[0]->recovery->cc.conf->abba);
+        ok(conn->path_spaces[0]->recovery->cc.type->cc_init == policies[i]);
+        ok(conn->path_spaces[0]->recovery->cc.state.pico.abba.high.cwnd == 0);
+        ok(conn->path_spaces[0]->recovery->loss.rtt.latest == 0);
+        ok(conn->path_spaces[0]->recovery->loss.rtt.floor.newest_sample_until == 0);
+        ok(quicly_rtt_get_floor(&conn->path_spaces[0]->recovery->loss.rtt) ==
+           20); /* initial estimate inherited from the old path */
+        quicly_rtt_update(&conn->path_spaces[0]->recovery->loss.rtt, 80, 0, conn->stash.now);
+        ok(quicly_rtt_get_floor(&conn->path_spaces[0]->recovery->loss.rtt) == 80);
         quicly_free(conn);
     }
 }
@@ -1412,30 +1468,31 @@ static void test_l4s_feedback(void)
     quicly_conn_t *conn;
     ok(quicly_connect(&conn, &ctx, "example.com", &fake_address.sa, NULL, new_master_id(), ptls_iovec_init(NULL, 0), NULL, NULL,
                       NULL) == 0);
-    conn->egress.packet_number = 100;
+    conn->path_spaces[0]->recovery->packet_number = 100;
     quicly_ack_frame_t frame = {.largest_acknowledged = 20, .ecn_counts = {0, 19, 1}};
     quicly_cc_ecn_counts_t counts;
-    handle_ecn_feedback(conn, QUICLY_EPOCH_1RTT, &frame, 1, &counts);
+    handle_ecn_feedback(conn, conn->path_spaces[0], QUICLY_EPOCH_1RTT, &frame, 1, &counts);
     ok(counts.total == 20 && counts.ce == 1 && conn->egress.ecn.state == QUICLY_ECN_ON);
     ok(conn->super.stats.num_packets.acked_ecn_counts[1] == 19);
     ok(conn->super.stats.num_packets.acked_ecn_counts[2] == 1);
-    conn->egress.loss.largest_acked_packet_plus1.per_epoch[QUICLY_EPOCH_1RTT] = 21; /* as the loss detection engine records */
+    conn->path_spaces[0]->recovery->loss.largest_acked_packet_plus1.per_epoch[QUICLY_EPOCH_1RTT] =
+        21; /* as the loss detection engine records */
 
     /* ACKs that do not advance the largest acknowledged are ignored, whether the counters advance or regress. */
     frame.ecn_counts[2] = 2;
-    handle_ecn_feedback(conn, QUICLY_EPOCH_1RTT, &frame, 1, &counts);
+    handle_ecn_feedback(conn, conn->path_spaces[0], QUICLY_EPOCH_1RTT, &frame, 1, &counts);
     ok(counts.total == 0 && counts.ce == 0 && conn->egress.ecn.state == QUICLY_ECN_ON);
     frame.largest_acknowledged = 15; /* newly acknowledging a range omitted by newer ACKs */
     frame.ecn_counts[1] = 14;
     frame.ecn_counts[2] = 0;
-    handle_ecn_feedback(conn, QUICLY_EPOCH_1RTT, &frame, 1, &counts);
+    handle_ecn_feedback(conn, conn->path_spaces[0], QUICLY_EPOCH_1RTT, &frame, 1, &counts);
     ok(counts.total == 0 && counts.ce == 0 && conn->egress.ecn.state == QUICLY_ECN_ON);
 
     /* Counter regression in an ACK that advances the largest acknowledged fails validation. */
     frame.largest_acknowledged = 21;
     frame.ecn_counts[1] = 19;
     frame.ecn_counts[2] = 0;
-    handle_ecn_feedback(conn, QUICLY_EPOCH_1RTT, &frame, 1, &counts);
+    handle_ecn_feedback(conn, conn->path_spaces[0], QUICLY_EPOCH_1RTT, &frame, 1, &counts);
     ok(counts.total == 0 && counts.ce == 0 && conn->egress.ecn.state == QUICLY_ECN_OFF);
     ok(quicly_send_get_ecn_bits(conn) == 0);
     quicly_free(conn);
@@ -1443,9 +1500,9 @@ static void test_l4s_feedback(void)
     for (int is_ack_ecn = 0; is_ack_ecn != 2; ++is_ack_ecn) {
         ok(quicly_connect(&conn, &ctx, "example.com", &fake_address.sa, NULL, new_master_id(), ptls_iovec_init(NULL, 0), NULL, NULL,
                           NULL) == 0);
-        conn->egress.packet_number = 100;
+        conn->path_spaces[0]->recovery->packet_number = 100;
         frame = (quicly_ack_frame_t){.largest_acknowledged = 20, .ecn_counts = {20, 0, 0}};
-        handle_ecn_feedback(conn, QUICLY_EPOCH_1RTT, &frame, is_ack_ecn, &counts);
+        handle_ecn_feedback(conn, conn->path_spaces[0], QUICLY_EPOCH_1RTT, &frame, is_ack_ecn, &counts);
         ok(counts.total == 0 && conn->egress.ecn.state == QUICLY_ECN_OFF); /* missing feedback or ECT(1) rewritten to ECT(0) */
         quicly_free(conn);
     }
@@ -1490,7 +1547,7 @@ static void test_l4s_transfer(void)
     ok(transmit(server, client) > 0);
     ok(client->super.stats.num_packets.acked_ecn_counts[2] != 0);
     /* the CE marks have reached the congestion controller */
-    ok(client->egress.cc.num_ecn_loss_episodes == 1);
+    ok(client->path_spaces[0]->recovery->cc.num_ecn_loss_episodes == 1);
     ok(quicly_send_get_ecn_bits(client) == 1);
     quicly_free(client);
     quicly_free(server);
@@ -1498,7 +1555,7 @@ static void test_l4s_transfer(void)
 
 static void test_resume_sendrate(void)
 {
-    quicly_conn_t conn = {0};
+    quicly_path_space_t ps = {.recovery = &(quicly_path_recovery_t){0}};
     uint64_t rate;
     uint32_t rtt;
     const struct {
@@ -1506,16 +1563,16 @@ static void test_resume_sendrate(void)
         uint32_t stored;
     } cases[] = {{0.001f, 1}, {0.25f, 1}, {1, 1}, {1.25f, 2}, {250, 250}};
 
-    quicly_ratemeter_init(&conn.egress.ratemeter);
-    conn.egress.loss.rtt.minimum = 0.25f;
-    calc_resume_sendrate(&conn, &rate, &rtt);
+    quicly_ratemeter_init(&ps.recovery->ratemeter);
+    ps.recovery->loss.rtt.minimum = 0.25f;
+    calc_resume_sendrate(&ps, &rate, &rtt);
     ok(rate == 0 && rtt == 0);
 
-    quicly_ratemeter_on_ack(&conn.egress.ratemeter, 1000, 1000, 0, 1);
-    quicly_ratemeter_on_ack(&conn.egress.ratemeter, 1050, 51000, 1, 2);
+    quicly_ratemeter_on_ack(&ps.recovery->ratemeter, 1000, 1000, 0, 1);
+    quicly_ratemeter_on_ack(&ps.recovery->ratemeter, 1050, 51000, 1, 2);
     for (size_t i = 0; i < PTLS_ELEMENTSOF(cases); ++i) {
-        conn.egress.loss.rtt.minimum = cases[i].minimum;
-        calc_resume_sendrate(&conn, &rate, &rtt);
+        ps.recovery->loss.rtt.minimum = cases[i].minimum;
+        calc_resume_sendrate(&ps, &rate, &rtt);
         ok(rate == 1000000);
         ok(rtt == cases[i].stored);
     }
@@ -1530,6 +1587,42 @@ static void test_jumpstart_cwnd(void)
     ok(derive_jumpstart_cwnd(UINT32_MAX, 1200, 250, 1000000, 125) == 125000); /* if RTT decreses, CWND is reduced proportionally */
 
     ok(derive_jumpstart_cwnd(64, 1250, 250, 1000000, 250) == 80000);
+
+    /* path 0 jumpstart CWND uses configured transport max UDP payload size */
+    quicly_context_t ctx = quic_ctx;
+    ctx.egress[0].pacing = 1;
+    ctx.egress[0].default_jumpstart_packets = 80;
+    quicly_conn_t *client, *server;
+    quicly_address_t dest, src;
+    struct iovec dgrams[8];
+    uint8_t buf[PTLS_ELEMENTSOF(dgrams) * 1500];
+    quicly_decoded_packet_t decoded[PTLS_ELEMENTSOF(dgrams) * 4];
+    size_t num_dgrams = PTLS_ELEMENTSOF(dgrams);
+
+    ok(quicly_connect(&client, &ctx, "example.com", &fake_address.sa, NULL, new_master_id(), ptls_iovec_init(NULL, 0), NULL, NULL,
+                      NULL) == 0);
+    ok(quicly_send(client, &dest, &src, dgrams, &num_dgrams, buf, sizeof(buf)) == 0);
+    size_t num_decoded = decode_packets(decoded, dgrams, num_dgrams);
+    ok(num_decoded == 1);
+    ok(quicly_accept(&server, &ctx, NULL, &fake_address.sa, decoded, NULL, new_master_id(), NULL, NULL) == 0);
+    quic_now += 20;
+    transmit(server, client);
+    quic_now += 20;
+    transmit(client, server);
+
+    quicly_stream_t *stream;
+    ok(quicly_open_stream(server, &stream, 0) == 0);
+    uint8_t data[150000] = {0};
+    ok(quicly_streambuf_egress_write(stream, data, sizeof(data)) == 0);
+    num_dgrams = PTLS_ELEMENTSOF(dgrams);
+    ok(quicly_send(server, &dest, &src, dgrams, &num_dgrams, buf, sizeof(buf)) == 0);
+    quicly_stats_t stats;
+    ok(quicly_get_stats(server, &stats) == 0);
+    ok(stats.jumpstart.cwnd == quicly_cc_calc_initial_cwnd(80, ctx.transport_params.max_udp_payload_size));
+    ok(stats.jumpstart.cwnd == 80 * 1472);
+
+    quicly_free(client);
+    quicly_free(server);
 }
 
 static void test_setup_connected_peers(quicly_conn_t **client, quicly_conn_t **server)
@@ -1620,13 +1713,13 @@ static void test_rotate_local_cids_upon_key_change(void)
     quicly_conn_t *client, *server;
     test_setup_connected_peers(&client, &server);
 
-    /* the CIDs are rotated when the server sends packets, and the client switches to the new ones, whose sequence numbers start
-     * from the next one to be issued at the moment the key changes */
-    uint64_t first_new_sequence = server->super.local.cid_set.plaintext.path_id;
+    /* the CIDs are rotated when the server sends packets, and the client switches to the new ones, whose tags start at
+     * the next unused tag at the moment the key changes */
+    uint64_t first_new_tag = server->cid_tag_alloc.next_tag;
     ++rotating_key_generation;
     send_and_get_dcid_path_id(server, client);
     exchange_until_idle(client, server);
-    ok(send_and_get_dcid_path_id(client, server) >= first_new_sequence);
+    ok(send_and_get_dcid_path_id(client, server) >= first_new_tag);
 
     quicly_free(client);
     quicly_free(server);
@@ -1645,9 +1738,41 @@ static void test_rotate_local_cids_after_handshake(void)
                       NULL, NULL) == 0);
     ++rotating_key_generation;
     ok(quicly_send(client, &dest, &src, &datagram, &num_datagrams, buf, sizeof(buf)) == 0);
-    ok(client->super.local.cid_set.retire_prior_to == 0);
+    ok(client->path_spaces[0]->local_cid_set.retire_prior_to == 0);
 
     quicly_free(client);
+}
+
+static void test_rotate_local_cids_multipath(void)
+{
+    uint64_t saved_max_path_id = quic_ctx.transport_params.initial_max_path_id;
+    quic_ctx.transport_params.initial_max_path_id = 1;
+    quicly_conn_t *client, *server;
+    test_setup_connected_peers(&client, &server);
+    assert(client->path_spaces[1] != NULL && server->path_spaces[1] != NULL);
+
+    /* The unused secondary path has one advertised CID. Its next sequence is independent of the shared CID tag counter. */
+    quicly_local_cid_set_t *set = &server->path_spaces[1]->local_cid_set;
+    uint64_t next_sequence = set->_next_sequence;
+    ok(next_sequence == 1 && server->cid_tag_alloc.next_tag > next_sequence);
+    ++rotating_key_generation;
+    send_and_get_dcid_path_id(server, client);
+    exchange_until_idle(client, server);
+
+    ok(set->retire_prior_to == next_sequence);
+    quicly_remote_cid_set_t *remote = &client->path_spaces[1]->remote_cid_set;
+    size_t num_available = 0;
+    for (size_t i = 0; i < PTLS_ELEMENTSOF(remote->cids); ++i) {
+        if (remote->cids[i].state == QUICLY_REMOTE_CID_UNAVAILABLE)
+            continue;
+        ok(remote->cids[i].sequence == next_sequence && remote->cids[i].state == QUICLY_REMOTE_CID_AVAILABLE);
+        ++num_available;
+    }
+    ok(num_available == 1);
+
+    quicly_free(client);
+    quicly_free(server);
+    quic_ctx.transport_params.initial_max_path_id = saved_max_path_id;
 }
 
 static void test_rotate_local_cids(void)
@@ -1659,6 +1784,7 @@ static void test_rotate_local_cids(void)
 
     subtest("upon-key-change", test_rotate_local_cids_upon_key_change);
     subtest("after-handshake", test_rotate_local_cids_after_handshake);
+    subtest("multipath", test_rotate_local_cids_multipath);
 
     quic_ctx.cid_encryptor = orig_encryptor;
     quicly_free_default_cid_encryptor(rotating_inner);
@@ -1672,11 +1798,11 @@ static void test_cc_limited_drain_and_resume(void)
     test_setup_connected_peers(&client, &server);
     quicly_stream_t *stream;
     ok(quicly_open_stream(client, &stream, 0) == 0);
-    ok(client->egress.loss.sentmap.bytes_in_flight == 0);
+    ok(client->path_spaces[0]->recovery->loss.sentmap.bytes_in_flight == 0);
 
     quicly_stats_t before, stats;
     quicly_get_stats(client, &before);
-    uint32_t mtu = client->egress.max_udp_payload_size;
+    uint32_t mtu = client->path_spaces[0]->recovery->max_udp_payload_size;
     quicly_address_t dest, src;
     struct iovec datagrams[32];
     uint8_t buf[PTLS_ELEMENTSOF(datagrams) * mtu], zeros[2 * mtu];
@@ -1685,14 +1811,15 @@ static void test_cc_limited_drain_and_resume(void)
 
     /* Fill CWND without delivering any packets yet. Each write fits in one packet, leaving no queued data when the window
      * becomes full. Even the early packets, sent with little in flight, should contribute to growth when acknowledged. */
-    for (; client->egress.loss.sentmap.bytes_in_flight < before.cc.cwnd && num_datagrams < PTLS_ELEMENTSOF(datagrams);
+    for (; client->path_spaces[0]->recovery->loss.sentmap.bytes_in_flight < before.cc.cwnd &&
+           num_datagrams < PTLS_ELEMENTSOF(datagrams);
          ++num_datagrams) {
         ok(quicly_streambuf_egress_write(stream, zeros, mtu - 100 /* leave room for QUIC headers */) == 0);
         size_t count = 1;
         ok(quicly_send(client, &dest, &src, datagrams + num_datagrams, &count, buf + num_datagrams * mtu, mtu) == 0);
         ok(count == 1);
     }
-    ok(client->egress.loss.sentmap.bytes_in_flight >= before.cc.cwnd);
+    ok(client->path_spaces[0]->recovery->loss.sentmap.bytes_in_flight >= before.cc.cwnd);
     ok(!scheduler_can_send(client));
 
     /* Drain the flight one ACK at a time. All of it must count toward slow-start growth, including the tail acknowledged
@@ -1707,19 +1834,19 @@ static void test_cc_limited_drain_and_resume(void)
         uint64_t bytes_acked = stats.num_bytes.ack_received - before.num_bytes.ack_received;
         ok(stats.cc.cwnd == before.cc.cwnd + bytes_acked / mtu * mtu);
     }
-    ok(client->egress.loss.sentmap.bytes_in_flight == 0);
+    ok(client->path_spaces[0]->recovery->loss.sentmap.bytes_in_flight == 0);
     ok(stats.cc.cwnd > before.cc.cwnd);
 
     /* Resume with enough data to grow CWND if it were incorrectly still CC-limited, but too little to fill the window. */
     uint32_t cwnd = stats.cc.cwnd;
     ok(quicly_streambuf_egress_write(stream, zeros, 2 * mtu) == 0);
     ok(transmit(client, server) > 0);
-    ok(client->egress.loss.sentmap.bytes_in_flight >= 2 * mtu);
-    ok(client->egress.loss.sentmap.bytes_in_flight < cwnd / 2);
+    ok(client->path_spaces[0]->recovery->loss.sentmap.bytes_in_flight >= 2 * mtu);
+    ok(client->path_spaces[0]->recovery->loss.sentmap.bytes_in_flight < cwnd / 2);
     quic_now += QUICLY_DELAYED_ACK_TIMEOUT;
     ok(transmit(server, client) == 1);
     quicly_get_stats(client, &stats);
-    ok(client->egress.loss.sentmap.bytes_in_flight == 0);
+    ok(client->path_spaces[0]->recovery->loss.sentmap.bytes_in_flight == 0);
     ok(stats.cc.cwnd == cwnd);
     ok(stats.num_packets.lost == 0);
 
@@ -1758,7 +1885,8 @@ static void test_ack_for_unsent_pn(void)
     uint64_t ecn_counts[3] = {0};
     uint8_t ackbuf[64], *ack_end;
     quicly_ranges_init(&ranges);
-    ok(quicly_ranges_add(&ranges, server->egress.packet_number, server->egress.packet_number + 1) == 0);
+    ok(quicly_ranges_add(&ranges, server->path_spaces[0]->recovery->packet_number,
+                         server->path_spaces[0]->recovery->packet_number + 1) == 0);
     ok((ack_end = quicly_encode_ack_frame(ackbuf, ackbuf + sizeof(ackbuf), &ranges, ecn_counts, 0)) != NULL);
     quicly_ranges_clear(&ranges);
 
@@ -1815,19 +1943,20 @@ static void test_datagram_frame_amplification_limit(void)
     ok(quicly_send(client, &dest, &src, &datagram, &num_datagrams, buf, sizeof(buf)) == 0);
     ok(decode_packets(&decoded, &datagram, 1) == 1);
     ok(quicly_accept(&server, &quic_ctx, NULL, &fake_address.sa, &decoded, NULL, new_master_id(), NULL, NULL) == 0);
-    uint64_t budget = server->super.stats.num_bytes.received * quic_ctx.pre_validation_amplification_limit;
+    struct st_quicly_conn_path_t *path = get_path(server, 0);
+    uint64_t budget = path->bytes_received * quic_ctx.pre_validation_amplification_limit;
 
     /* Without the limit, each round would emit another datagram. As is the case with frames subject to the send window, the limit
      * is exceeded by no more than one datagram. */
     for (size_t i = 0; i != 16; ++i)
         num_datagrams = datagram_frame_amplification_send(server, 1);
     ok(num_datagrams == 0);
-    ok(server->super.stats.num_bytes.sent <= budget + server->egress.max_udp_payload_size);
+    ok(path->bytes_sent <= budget + server->path_spaces[0]->recovery->max_udp_payload_size);
 
     /* A datagram is started as long as some allowance remains, but the second frame, which needs another datagram, is not sent (the
      * number of bytes sent is overwritten to set the remaining allowance). */
     uint64_t num_frames_sent = server->super.stats.num_frames_sent.datagram;
-    server->super.stats.num_bytes.sent = budget - 500;
+    path->bytes_sent = budget - 500;
     ok(datagram_frame_amplification_send(server, 2) == 1);
     ok(server->super.stats.num_frames_sent.datagram == num_frames_sent + 1);
 
@@ -2034,7 +2163,7 @@ static void test_fractional_rtt_measurement(void)
     quic_now_submillisec = 0.25;
     quicly_send_context_t s;
     test_setup_send_context(server, &s, &datagram, buf, sizeof(buf));
-    ok(send_ack(server, &server->application->super, &s) == 0);
+    ok(send_ack(server, &server->application->super, 0, 0, &s) == 0);
     ok(commit_send_packet(server, &s, 0) == 0);
     unlock_now(server);
     ok(decode_packets(&decoded, &datagram, 1) == 1);
@@ -2143,7 +2272,7 @@ static void test_time_threshold_loss_in_recovery(void)
     ok(transmit(server, client) == 1);
 
     /* upon the alarm, P0 is declared lost by time threshold, entering recovery; packets being sent are kept in flight */
-    quic_now = client->egress.loss.alarm_at;
+    quic_now = client->path_spaces[0]->recovery->loss.alarm_at;
     num_datagrams = PTLS_ELEMENTSOF(datagrams);
     ok(quicly_send(client, &dest, &src, datagrams, &num_datagrams, buf, sizeof(buf)) == 0);
     quicly_get_stats(client, &stats);
@@ -2155,15 +2284,17 @@ static void test_time_threshold_loss_in_recovery(void)
     ok(decode_packets(&decoded, second + 1, 1) == 1);
     ok(quicly_receive(server, NULL, &fake_address.sa, &decoded) == 0);
     ok(transmit(server, client) == 1);
-    ok(client->egress.loss.loss_time != INT64_MAX);
-    ok(client->egress.loss.largest_acked_packet_plus1.all_ - 1 < client->egress.cc.recovery_end);
-    ok(client->egress.loss.sentmap.bytes_in_flight >= client->egress.cc.cwnd + client->egress.max_udp_payload_size);
+    ok(client->path_spaces[0]->recovery->loss.loss_time != INT64_MAX);
+    ok(client->path_spaces[0]->recovery->loss.largest_acked_packet_plus1.all_ - 1 <
+       client->path_spaces[0]->recovery->cc.recovery_end);
+    ok(client->path_spaces[0]->recovery->loss.sentmap.bytes_in_flight >=
+       client->path_spaces[0]->recovery->cc.cwnd + client->path_spaces[0]->recovery->max_udp_payload_size);
 
     /* the alarm is not scheduled for time-threshold loss detection */
-    ok(client->egress.loss.alarm_at != client->egress.loss.loss_time);
+    ok(client->path_spaces[0]->recovery->loss.alarm_at != client->path_spaces[0]->recovery->loss.loss_time);
 
     /* P2 is declared lost upon receiving the next ACK, that is sent in response to P4 and P5 */
-    quic_now = client->egress.loss.loss_time;
+    quic_now = client->path_spaces[0]->recovery->loss.loss_time;
     for (size_t i = 2; i <= 3; ++i) {
         ok(decode_packets(&decoded, second + i, 1) == 1);
         ok(quicly_receive(server, NULL, &fake_address.sa, &decoded) == 0);
@@ -2218,10 +2349,11 @@ static void retransmit_trigger_max_streams_uni(quicly_conn_t *client, quicly_con
 {
     quicly_stream_t *stream;
     ok(quicly_open_stream(client, &stream, 1) == 0);
+    quicly_stream_id_t stream_id = stream->stream_id;
     quicly_streambuf_egress_write(stream, "a", 1);
     quicly_streambuf_egress_shutdown(stream);
     transmit(client, server);
-    ok(quicly_get_stream(server, stream->stream_id) == NULL);
+    ok(quicly_get_stream(server, stream_id) == NULL);
 }
 
 /* client and server finish both directions of a bidi stream; once the server retires it, stream credit is returned */
@@ -2229,16 +2361,17 @@ static void retransmit_trigger_max_streams_bidi(quicly_conn_t *client, quicly_co
 {
     quicly_stream_t *stream;
     ok(quicly_open_stream(client, &stream, 0) == 0);
+    quicly_stream_id_t stream_id = stream->stream_id;
     quicly_streambuf_egress_write(stream, "a", 1);
     quicly_streambuf_egress_shutdown(stream);
     transmit(client, server);
-    quicly_stream_t *server_stream = quicly_get_stream(server, stream->stream_id);
+    quicly_stream_t *server_stream = quicly_get_stream(server, stream_id);
     ok(server_stream != NULL);
     quicly_streambuf_egress_shutdown(server_stream);
     transmit(server, client);
     quic_now += QUICLY_DELAYED_ACK_TIMEOUT;
     transmit(client, server);
-    ok(quicly_get_stream(server, stream->stream_id) == NULL);
+    ok(quicly_get_stream(server, stream_id) == NULL);
 }
 
 /* client opens one more uni stream than permitted */
@@ -2359,7 +2492,7 @@ static void test_retransmit(void)
     quic_ctx.transport_params.max_stream_data.bidi_local = 4096;
     quic_ctx.transport_params.max_stream_data.bidi_remote = 4096;
     quic_ctx.transport_params.max_stream_data.uni = 4096;
-    
+
 #define TEST(frame, from_server, trigger)                                                                                          \
     subtest(#frame, do_test_retransmit, offsetof(quicly_stats_t, num_frames_sent.frame), from_server, retransmit_trigger_##trigger)
     TEST(reset_stream, 0, reset_stream);
@@ -2737,7 +2870,7 @@ static quicly_error_t inject_frames(quicly_conn_t *conn, const void *frames, siz
     quicly_error_t ret;
 
     lock_now(conn, 0);
-    ret = handle_payload(conn, QUICLY_EPOCH_1RTT, 0, frames, len, &offending_frame_type, &is_ack_only, &is_probe_only);
+    ret = handle_payload(conn, QUICLY_EPOCH_1RTT, 0, NULL, frames, len, &offending_frame_type, &is_ack_only, &is_probe_only);
     unlock_now(conn);
 
     return ret;
@@ -3060,7 +3193,7 @@ static void test_reset_in_on_send_emit(void)
 
     /* fill the unused slots of the sentmap with stale entries of the stream, each carrying an inverted range, so that the test
      * reliably detects use of the entry being left uninitialized */
-    struct st_quicly_sent_block_t *tail = client->egress.loss.sentmap.tail;
+    struct st_quicly_sent_block_t *tail = client->path_spaces[0]->recovery->loss.sentmap.tail;
     ok(tail != NULL && tail->next_insert_at < PTLS_ELEMENTSOF(tail->entries) - 4);
     if (tail != NULL) {
         for (size_t i = tail->next_insert_at; i < PTLS_ELEMENTSOF(tail->entries); ++i) {
@@ -3079,7 +3212,8 @@ static void test_reset_in_on_send_emit(void)
     /* the entry allocated for the dropped STREAM frame is a no-op, and the entries of the stream that are in flight carry valid
      * ranges */
     size_t num_noop_entries = 0;
-    for (struct st_quicly_sent_block_t *block = client->egress.loss.sentmap.head; block != NULL; block = block->next) {
+    for (struct st_quicly_sent_block_t *block = client->path_spaces[0]->recovery->loss.sentmap.head; block != NULL;
+         block = block->next) {
         for (size_t i = 0; i < block->next_insert_at; ++i) {
             quicly_sent_t *sent = block->entries + i;
             if (sent->acked == on_ack_noop) {
@@ -3549,6 +3683,42 @@ static void do_test_migration_during_handshake(int second_flight_from_orig_addre
     quicly_free(server);
 }
 
+static void test_amplification_blocked_handshake_timeout(void)
+{
+    uint32_t orig_handshake_timeout_rtt_multiplier = quic_ctx.handshake_timeout_rtt_multiplier;
+    quic_ctx.handshake_timeout_rtt_multiplier = 1;
+
+    quicly_conn_t *client, *server;
+    quicly_address_t destaddr, srcaddr;
+    struct iovec datagrams[4];
+    uint8_t buf[PTLS_ELEMENTSOF(datagrams) * quic_ctx.transport_params.max_udp_payload_size];
+    quicly_decoded_packet_t decoded[4];
+
+    ok(quicly_connect(&client, &quic_ctx, "example.com", &fake_address.sa, NULL, new_master_id(), ptls_iovec_init(NULL, 0), NULL,
+                      NULL, NULL) == 0);
+    size_t num_datagrams = PTLS_ELEMENTSOF(datagrams);
+    ok(quicly_send(client, &destaddr, &srcaddr, datagrams, &num_datagrams, buf, sizeof(buf)) == 0);
+    ok(num_datagrams == 1);
+    ok(decode_packets(decoded, datagrams, num_datagrams) == 1);
+    ok(quicly_accept(&server, &quic_ctx, NULL, &fake_address.sa, decoded, NULL, new_master_id(), NULL, NULL) == 0);
+
+    struct st_quicly_conn_path_t *server_path = get_path(server, 0);
+    server_path->bytes_sent = server_path->bytes_received * quic_ctx.pre_validation_amplification_limit;
+    ok(calc_amplification_limit_allowance(server, server_path) == 0);
+    quic_now = server->created_at +
+               (int64_t)(quic_ctx.handshake_timeout_rtt_multiplier * server->path_spaces[0]->recovery->loss.rtt.smoothed);
+    ok(quicly_get_first_timeout(server) > quic_now);
+
+    num_datagrams = PTLS_ELEMENTSOF(datagrams);
+    ok(quicly_send(server, &destaddr, &srcaddr, datagrams, &num_datagrams, buf, sizeof(buf)) == QUICLY_ERROR_FREE_CONNECTION);
+    ok(num_datagrams == 0);
+    ok(quicly_get_state(server) == QUICLY_STATE_DRAINING);
+
+    quicly_free(client);
+    quicly_free(server);
+    quic_ctx.handshake_timeout_rtt_multiplier = orig_handshake_timeout_rtt_multiplier;
+}
+
 static void test_migration_during_handshake(void)
 {
     subtest("migrate-before-2nd", do_test_migration_during_handshake, 0);
@@ -3606,14 +3776,15 @@ static void test_path_validation_spoofed(void)
     client_send_one_byte(client);
     num_datagrams = transmit_from(client, server, (void *)&newaddr, &destaddr, sizes);
     ok(num_datagrams == 1);
-    ok(server->paths[1] != NULL);
-    ok(server->paths[1]->num_bytes.received == sizes[0]);
+    size_t candidate = encode_flat_path_index(0, 1);
+    ok(get_path(server, candidate) != NULL);
+    ok(get_path(server, candidate)->bytes_received == sizes[0]);
     uint64_t budget = sizes[0] * quic_ctx.pre_validation_amplification_limit;
-    ok(budget < server->egress.max_udp_payload_size);
+    ok(budget < server->path_spaces[0]->recovery->max_udp_payload_size);
 
     /* run the server until it gives up path validation, discarding everything it sends */
     uint64_t bytes_sent_to_newaddr = 0;
-    for (size_t i = 0; server->paths[1] != NULL && i < 1000; ++i) {
+    for (size_t i = 0; get_path(server, candidate) != NULL && i < 1000; ++i) {
         int64_t timeout = quicly_get_first_timeout(server);
         if (quic_now < timeout)
             quic_now = timeout;
@@ -3623,7 +3794,7 @@ static void test_path_validation_spoofed(void)
                 bytes_sent_to_newaddr += sizes[j];
         }
     }
-    ok(server->paths[1] == NULL);
+    ok(get_path(server, candidate) == NULL);
     ok(server->super.stats.num_paths.validation_failed == 1);
     ok(0 < bytes_sent_to_newaddr && bytes_sent_to_newaddr <= budget);
 
@@ -3654,10 +3825,10 @@ static void test_pto_with_backup_path_probe(void)
     num_datagrams = PTLS_ELEMENTSOF(datagrams);
     ok(quicly_send(server, &destaddr, &srcaddr, datagrams, &num_datagrams, buf, sizeof(buf)) == 0);
     ok(num_datagrams == 1);
-    ok(server->egress.loss.alarm_at != INT64_MAX);
+    ok(server->path_spaces[0]->recovery->loss.alarm_at != INT64_MAX);
 
     /* when the loss timer fires, a packet from a new client address arrives, scheduling a PATH_CHALLENGE on a backup path */
-    quic_now = server->egress.loss.alarm_at;
+    quic_now = server->path_spaces[0]->recovery->loss.alarm_at;
     ok(quicly_open_stream(client, &stream, 0) == 0);
     ok(quicly_streambuf_egress_write(stream, "a", 1) == 0);
     num_datagrams = PTLS_ELEMENTSOF(datagrams);
@@ -3666,25 +3837,25 @@ static void test_pto_with_backup_path_probe(void)
     num_decoded = decode_packets(decoded, datagrams, num_datagrams);
     for (size_t i = 0; i != num_decoded; ++i)
         ok(quicly_receive(server, NULL, (void *)&newaddr, decoded + i) == 0);
-    ok(server->paths[1] != NULL);
-    ok(server->egress.loss.alarm_at <= quic_now);
-    int8_t pto_count = server->egress.loss.pto_count;
+    ok(server->path_spaces[0]->addrs[1] != NULL);
+    ok(server->path_spaces[0]->recovery->loss.alarm_at <= quic_now);
+    int8_t pto_count = server->path_spaces[0]->recovery->loss.pto_count;
 
     /* server sends a PATH_CHALLENGE on the backup path, without consuming the loss timer */
     num_datagrams = PTLS_ELEMENTSOF(datagrams);
     ok(quicly_send(server, &destaddr, &srcaddr, datagrams, &num_datagrams, buf, sizeof(buf)) == 0);
     ok(num_datagrams == 1);
     ok(compare_socket_address(&destaddr.sa, (void *)&newaddr) == 0);
-    ok(server->egress.loss.pto_count == pto_count);
-    ok(server->egress.loss.alarm_at <= quic_now);
+    ok(server->path_spaces[0]->recovery->loss.pto_count == pto_count);
+    ok(server->path_spaces[0]->recovery->loss.alarm_at <= quic_now);
 
     /* then, sends the PTO probe on the primary path */
     num_datagrams = PTLS_ELEMENTSOF(datagrams);
     ok(quicly_send(server, &destaddr, &srcaddr, datagrams, &num_datagrams, buf, sizeof(buf)) == 0);
     ok(num_datagrams != 0);
     ok(compare_socket_address(&destaddr.sa, &fake_address.sa) == 0);
-    ok(server->egress.loss.pto_count != pto_count);
-    ok(quic_now < server->egress.loss.alarm_at);
+    ok(server->path_spaces[0]->recovery->loss.pto_count != pto_count);
+    ok(quic_now < server->path_spaces[0]->recovery->loss.alarm_at);
 
     quicly_free(client);
     quicly_free(server);
@@ -3746,11 +3917,26 @@ static void test_stats_foreach(void)
 #undef CHECK
 }
 
+/* loss statistics must not depend on how many random bytes unrelated tests consumed */
+static void test_lossy_isolated(void)
+{
+    static const uint8_t key[PTLS_AES128_KEY_SIZE] = {0}, iv[PTLS_AES_IV_SIZE] = {0};
+    ptls_cipher_context_t *saved = test_random_cipher;
+    test_random_cipher = ptls_cipher_new(&ptls_openssl_aes128ctr, 1, key);
+    assert(test_random_cipher != NULL);
+    ptls_cipher_init(test_random_cipher, iv);
+    test_lossy();
+    ptls_cipher_free(test_random_cipher);
+    test_random_cipher = saved;
+}
+
+#include "multipath.h"
+
 int main(int argc, char **argv)
 {
     static ptls_iovec_t cert;
     static ptls_openssl_sign_certificate_t cert_signer;
-    static ptls_context_t tlsctx = {.random_bytes = ptls_openssl_random_bytes,
+    static ptls_context_t tlsctx = {.random_bytes = test_random_bytes,
                                     .get_time = &ptls_get_time,
                                     .key_exchanges = ptls_openssl_key_exchanges,
                                     .cipher_suites = ptls_openssl_cipher_suites,
@@ -3772,6 +3958,13 @@ int main(int argc, char **argv)
     (void)OSSL_PROVIDER_load(NULL, "legacy");
     (void)OSSL_PROVIDER_load(NULL, "default");
 #endif
+
+    {
+        static const uint8_t key[PTLS_AES128_KEY_SIZE] = {0}, iv[PTLS_AES_IV_SIZE] = {0};
+        test_random_cipher = ptls_cipher_new(&ptls_openssl_aes128ctr, 1, key);
+        assert(test_random_cipher != NULL);
+        ptls_cipher_init(test_random_cipher, iv);
+    }
 
     {
         BIO *bio = BIO_new_mem_buf(RSA_CERTIFICATE, strlen(RSA_CERTIFICATE));
@@ -3807,17 +4000,19 @@ int main(int argc, char **argv)
     subtest("maxsender", test_maxsender);
     subtest("pacer", test_pacer);
     subtest("sentmap", test_sentmap);
+    subtest("path-sentmap", test_path_sentmap);
     subtest("loss", test_loss);
     subtest("adjust-stream-frame-layout", test_adjust_stream_frame_layout);
     subtest("adjust-crypto-frame-layout", test_adjust_crypto_frame_layout);
     subtest("test-vector", test_vector);
     subtest("test-retry-aead", test_retry_aead);
     subtest("transport-parameters", test_transport_parameters);
+    subtest("multipath-nonce", test_multipath_nonce);
     subtest("cid", test_cid);
     subtest("rotate-local-cids", test_rotate_local_cids);
     subtest("simple", test_simple);
     subtest("stream-concurrency", test_stream_concurrency);
-    subtest("lossy", test_lossy);
+    subtest("lossy", test_lossy_isolated);
     subtest("test-nondecryptable-initial", test_nondecryptable_initial);
     subtest("set_cc", test_set_cc);
     subtest("egress-selection", test_egress_selection);
@@ -3873,11 +4068,24 @@ int main(int argc, char **argv)
     subtest("stream-open-refused", test_stream_open_refused);
     subtest("lower-receive-window", test_lower_receive_window);
     subtest("state-exhaustion", test_state_exhaustion);
+    subtest("amplification-blocked-handshake-timeout", test_amplification_blocked_handshake_timeout);
     subtest("migration-during-handshake", test_migration_during_handshake);
     subtest("path-validation-spoofed", test_path_validation_spoofed);
     subtest("pto-with-backup-path-probe", test_pto_with_backup_path_probe);
 
+    subtest("multipath-negotiation", test_multipath_negotiation);
+    subtest("multipath-lazy-recovery", test_multipath_lazy_recovery);
+    subtest("multipath-state-isolation", test_multipath_state_isolation);
+    subtest("multipath-lifecycle", test_multipath_lifecycle);
+    subtest("multipath-scheduling", test_multipath_scheduling);
+    subtest("multipath-custom-recovery", test_multipath_custom_recovery);
+    subtest("multipath-scaling-and-churn", test_multipath_scaling_and_churn);
+    subtest("multipath-abandon-during-send", test_multipath_abandon_during_send);
+
     subtest("stats-foreach", test_stats_foreach);
 
+    ptls_cipher_free(test_random_cipher);
+    ptls_openssl_dispose_sign_certificate(&cert_signer);
+    OPENSSL_free(cert.base);
     return done_testing();
 }

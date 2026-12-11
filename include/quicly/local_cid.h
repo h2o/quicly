@@ -52,10 +52,21 @@ enum en_quicly_local_cid_state_t {
  */
 typedef struct st_quicly_local_cid_t {
     enum en_quicly_local_cid_state_t state;
+    uint32_t cid_gen;
     uint64_t sequence;
     quicly_cid_t cid;
     uint8_t stateless_reset_token[QUICLY_STATELESS_RESET_TOKEN_LEN];
+    uint8_t cid_tag;
 } quicly_local_cid_t;
+
+/**
+ * shared per-connection CID slot and generation allocator
+ */
+typedef struct st_quicly_local_cid_alloc_t {
+    uint32_t *next_gen;
+    uint64_t in_use[4];
+    uint8_t next_tag;
+} quicly_local_cid_alloc_t;
 
 /**
  * manages a list of connection IDs we issue to the remote peer
@@ -63,7 +74,7 @@ typedef struct st_quicly_local_cid_t {
 typedef struct st_quicly_local_cid_set_t {
     /**
      * Identifier of the connection used by quicly. Three tuple of (node_id, thread_id, master_id) is used to identify the
-     * connection. `path_id` is maintained by the "local_cid" module, and used for identifying each CID being issued.
+     * connection. `path_id` and `cid_gen` are maintained by the "local_cid" module to identify each issued CID.
      */
     quicly_cid_plaintext_t plaintext;
     /**
@@ -76,7 +87,13 @@ typedef struct st_quicly_local_cid_set_t {
      * retained until the peer retires them, while the same number of new CIDs are issued.
      */
     quicly_local_cid_t cids[QUICLY_LOCAL_ACTIVE_CONNECTION_ID_LIMIT * 2];
+    /** Number of CIDs to keep available to the peer, excluding CIDs below retire_prior_to. */
+    size_t _size;
     quicly_cid_encryptor_t *_encryptor;
+    uint64_t _next_sequence;
+    quicly_local_cid_alloc_t *_tag_alloc;
+    uint8_t _local_next_cid_tag;
+    uint8_t _allow_empty;
     /**
      * value of the Retire Prior To field of the NEW_CONNECTION_ID frames being sent
      */
@@ -95,14 +112,25 @@ typedef struct st_quicly_local_cid_set_t {
  */
 void quicly_local_cid_init_set(quicly_local_cid_set_t *set, quicly_cid_encryptor_t *encryptor,
                                const quicly_cid_plaintext_t *new_cid);
+void quicly_local_cid_init_set_shared(quicly_local_cid_set_t *set, quicly_cid_encryptor_t *encryptor,
+                                      const quicly_cid_plaintext_t *new_cid, quicly_local_cid_alloc_t *tag_alloc, int allow_empty);
+void quicly_local_cid_clear(quicly_local_cid_set_t *set);
+static inline void quicly_local_cid_alloc_dispose(quicly_local_cid_alloc_t *alloc)
+{
+    free(alloc->next_gen);
+    *alloc = (quicly_local_cid_alloc_t){0};
+}
 /**
- * Issues CIDs so that `size` CIDs are available to the peer. Afterwards, the number is retained by issuing a new CID whenever the
- * peer retires one. This function is called once, after initialization. `size` must not exceed
- * QUICLY_LOCAL_ACTIVE_CONNECTION_ID_LIMIT.
+ * Maintains up to `size` CIDs available to the peer, issuing replacements as the peer retires them. The target can increase
+ * up to QUICLY_LOCAL_ACTIVE_CONNECTION_ID_LIMIT.
  *
  * Returns true if there is something to send.
  */
 int quicly_local_cid_set_size(quicly_local_cid_set_t *set, size_t size);
+static inline size_t quicly_local_cid_get_size(const quicly_local_cid_set_t *set)
+{
+    return set->_size;
+}
 /**
  * tells the module that the first `num_sent` pending CIDs have been sent
  */
