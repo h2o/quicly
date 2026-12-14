@@ -3589,6 +3589,44 @@ static void client_send_one_byte(quicly_conn_t *client)
     ok(quicly_streambuf_egress_write(stream, "a", 1) == 0);
 }
 
+static void test_migration_reordered(void)
+{
+    quicly_conn_t *client, *server;
+    struct sockaddr_in newaddr = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(0x7f000002), .sin_port = htons(12345)};
+    quicly_address_t destaddr, srcaddr;
+    struct iovec datagrams[8];
+    uint8_t buf[PTLS_ELEMENTSOF(datagrams) * quic_ctx.transport_params.max_udp_payload_size];
+    quicly_decoded_packet_t decoded[PTLS_ELEMENTSOF(datagrams) * 4];
+    size_t sizes[8], num_datagrams = PTLS_ELEMENTSOF(datagrams);
+
+    test_setup_connected_peers(&client, &server);
+
+    /* Keep a validated backup path so that validation does not mask the packet ordering decision. */
+    ok(new_path(server, 1, (void *)&newaddr, NULL) == 0);
+    server->paths[1]->path_challenge.send_at = INT64_MAX;
+    server->paths[1]->address_validated = 1;
+
+    /* Hold back one packet, then deliver a newer packet on the primary path. */
+    client_send_one_byte(client);
+    ok(quicly_send(client, &destaddr, &srcaddr, datagrams, &num_datagrams, buf, sizeof(buf)) == 0);
+    ok(num_datagrams == 1);
+    ok(decode_packets(decoded, datagrams, num_datagrams) == 1);
+    client_send_one_byte(client);
+    ok(transmit_from(client, server, &fake_address.sa, &destaddr, sizes) == 1);
+
+    /* The delayed packet cannot migrate the connection, but fresh data on the same path can. */
+    ok(quicly_receive(server, NULL, (void *)&newaddr, decoded) == 0);
+    ok(server->super.stats.num_paths.promoted == 0);
+    ok(compare_socket_address(&server->paths[0]->address.remote.sa, &fake_address.sa) == 0);
+    client_send_one_byte(client);
+    ok(transmit_from(client, server, (void *)&newaddr, &destaddr, sizes) == 1);
+    ok(server->super.stats.num_paths.promoted == 1);
+    ok(compare_socket_address(&server->paths[0]->address.remote.sa, (void *)&newaddr) == 0);
+
+    quicly_free(client);
+    quicly_free(server);
+}
+
 /**
  * A peer that sends a small datagram from a spoofed address cannot make the server send more than `pre_validation_amplification_limit`
  * times the amount to that address, throughout all the attempts of path validation.
@@ -3874,6 +3912,7 @@ int main(int argc, char **argv)
     subtest("lower-receive-window", test_lower_receive_window);
     subtest("state-exhaustion", test_state_exhaustion);
     subtest("migration-during-handshake", test_migration_during_handshake);
+    subtest("migration-reordered", test_migration_reordered);
     subtest("path-validation-spoofed", test_path_validation_spoofed);
     subtest("pto-with-backup-path-probe", test_pto_with_backup_path_probe);
 
