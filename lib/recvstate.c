@@ -28,6 +28,7 @@ void quicly_recvstate_init(quicly_recvstate_t *state)
     state->data_off = 0;
     state->eos = UINT64_MAX;
     state->app_error_code = UINT64_MAX;
+    state->reliable_size = UINT64_MAX;
 }
 
 void quicly_recvstate_init_closed(quicly_recvstate_t *state)
@@ -36,6 +37,7 @@ void quicly_recvstate_init_closed(quicly_recvstate_t *state)
     state->data_off = 0;
     state->eos = 0;
     state->app_error_code = UINT64_MAX;
+    state->reliable_size = UINT64_MAX;
 }
 
 void quicly_recvstate_dispose(quicly_recvstate_t *state)
@@ -103,11 +105,15 @@ quicly_error_t quicly_recvstate_reset(quicly_recvstate_t *state, uint64_t final_
         /* The sender has consumed flow control credit up to the final size; report the part of it that will never be received,
          * the rest having been accounted for as it arrived. This is done once, no byte of the stream being charged thereafter. */
         *bytes_missing = final_size - quicly_recvstate_bytes_allocated(state);
+        state->reliable_size = reliable_size;
     } else {
         /* the application error code cannot change between the resets received for one stream (section 5.2 of
          * draft-ietf-quic-reliable-stream-reset) */
         if (state->app_error_code != app_error_code)
             return QUICLY_TRANSPORT_ERROR_STREAM_STATE;
+        /* a value that does not reduce the Reliable Size as sent by the peer is ignored likewise */
+        if (reliable_size < state->reliable_size)
+            state->reliable_size = reliable_size;
         /* as the sender is only allowed to reduce the reliable size, a value that does not reduce it is the result of reordering,
          * and is to be ignored rather than being an error (section 5.2) */
         if (reliable_size >= state->eos)

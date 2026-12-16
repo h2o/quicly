@@ -2867,6 +2867,65 @@ static void test_reset_stream_at_repeated(int with_data_above)
 }
 
 /**
+ * `recvstate.eos` is raised to the bytes already received contiguously, whereas `recvstate.reliable_size` retains the Reliable Size
+ * as sent by the peer, lowered only by subsequent resets that reduce it.
+ */
+static void test_reset_stream_at_reliable_size(void)
+{
+    /* STREAM(id=0, len=10) "0123456789", then RESET_STREAM_AT(id=0, error=5, final=10, reliable=3) */
+    static const uint8_t data_all[] = {0x0a, 0x00, 0x0a, '0', '1', '2', '3', '4', '5', '6', '7', '8', '9'};
+    static const uint8_t reset_all3[] = {0x24, 0x00, 0x05, 0x0a, 0x03};
+    /* STREAM(id=4, len=2) "01", then RESET_STREAM_AT(id=4, error=5, final=10, reliable=4, 5, 1) */
+    static const uint8_t data_prefix[] = {0x0a, 0x04, 0x02, '0', '1'};
+    static const uint8_t reset_prefix4[] = {0x24, 0x04, 0x05, 0x0a, 0x04};
+    static const uint8_t reset_prefix5[] = {0x24, 0x04, 0x05, 0x0a, 0x05};
+    static const uint8_t reset_prefix1[] = {0x24, 0x04, 0x05, 0x0a, 0x01};
+    /* STREAM(id=8, len=3) "012", then RESET_STREAM(id=8, error=5, final=10) */
+    static const uint8_t data_rs[] = {0x0a, 0x08, 0x03, '0', '1', '2'};
+    static const uint8_t reset_rs[] = {0x04, 0x08, 0x05, 0x0a};
+    uint8_t reset_stream_at_orig = quic_ctx.transport_params.reset_stream_at;
+    quicly_conn_t *client, *server;
+    quicly_stream_t *stream;
+
+    quic_ctx.transport_params.reset_stream_at = 1;
+    test_setup_connected_peers(&client, &server);
+
+    /* all the bytes have been received; they remain available, while the peer's commitment is reported as sent */
+    ok(inject_frames(server, data_all, sizeof(data_all)) == 0);
+    ok((stream = quicly_get_stream(server, 0)) != NULL);
+    ok(stream->recvstate.reliable_size == UINT64_MAX);
+    ok(inject_frames(server, reset_all3, sizeof(reset_all3)) == 0);
+    ok(stream->recvstate.app_error_code == 5);
+    ok(stream->recvstate.eos == 10);
+    ok(stream->recvstate.reliable_size == 3);
+
+    /* resets that do not reduce the Reliable Size are ignored, those that do lower it below the bytes already received */
+    ok(inject_frames(server, data_prefix, sizeof(data_prefix)) == 0);
+    ok((stream = quicly_get_stream(server, 4)) != NULL);
+    ok(inject_frames(server, reset_prefix4, sizeof(reset_prefix4)) == 0);
+    ok(stream->recvstate.eos == 4);
+    ok(stream->recvstate.reliable_size == 4);
+    ok(inject_frames(server, reset_prefix5, sizeof(reset_prefix5)) == 0);
+    ok(stream->recvstate.eos == 4);
+    ok(stream->recvstate.reliable_size == 4);
+    ok(inject_frames(server, reset_prefix1, sizeof(reset_prefix1)) == 0);
+    ok(stream->recvstate.eos == 2);
+    ok(stream->recvstate.reliable_size == 1);
+    ok(quicly_recvstate_transfer_complete(&stream->recvstate));
+
+    /* RESET_STREAM carries a Reliable Size of zero */
+    ok(inject_frames(server, data_rs, sizeof(data_rs)) == 0);
+    ok((stream = quicly_get_stream(server, 8)) != NULL);
+    ok(inject_frames(server, reset_rs, sizeof(reset_rs)) == 0);
+    ok(stream->recvstate.eos == 3);
+    ok(stream->recvstate.reliable_size == 0);
+
+    quicly_free(client);
+    quicly_free(server);
+    quic_ctx.transport_params.reset_stream_at = reset_stream_at_orig;
+}
+
+/**
  * Section 5.2 forbids changing the application error code, and requires a Reliable Size that does not reduce the commitment to be
  * ignored. Those are separate rules: a first reset whose Reliable Size equals the Final Size reduces nothing, yet its error code
  * has to be retained and surfaced once the remaining bytes arrive.
@@ -3851,6 +3910,7 @@ int main(int argc, char **argv)
     subtest("reset-stream-at-accounting", test_reset_stream_at_accounting);
     subtest("reset-stream-at-repeated", test_reset_stream_at_repeated, 0);
     subtest("reset-stream-at-repeated-data-above", test_reset_stream_at_repeated, 1);
+    subtest("reset-stream-at-reliable-size", test_reset_stream_at_reliable_size);
     subtest("reset-stream-at-gap-after-reset", test_reset_stream_at_gap_after_reset);
     subtest("reset-stream-at-data-above", test_reset_stream_at_data_above);
     subtest("reset-stream-at-gap-above", test_reset_stream_at_gap_above);

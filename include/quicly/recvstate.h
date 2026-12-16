@@ -50,6 +50,13 @@ typedef struct st_quicly_recvstate_t {
      * application protocol error code of the reset that has been received, or UINT64_MAX if the stream has not been reset.
      */
     uint64_t app_error_code;
+    /**
+     * The Reliable Size as sent by the peer, i.e., the smallest value carried by the RESET_STREAM or RESET_STREAM_AT frames
+     * received (zero for RESET_STREAM), or UINT64_MAX if the stream has not been reset. Unlike `eos`, it is not raised to the bytes
+     * already received; an application relaying the stream uses it to tell the next hop how many bytes the original sender
+     * committed to.
+     */
+    uint64_t reliable_size;
 } quicly_recvstate_t;
 
 void quicly_recvstate_init(quicly_recvstate_t *state);
