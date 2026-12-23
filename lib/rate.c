@@ -66,7 +66,7 @@ void quicly_ratemeter_on_ack(quicly_ratemeter_t *meter, double now, uint64_t byt
     };
 }
 
-void quicly_ratemeter_report(quicly_ratemeter_t *meter, quicly_rate_t *rate)
+void quicly_ratemeter_report(const quicly_ratemeter_t *meter, quicly_rate_t *rate)
 {
     if (isnan(meter->estimate.smoothed)) {
         *rate = (quicly_rate_t){};

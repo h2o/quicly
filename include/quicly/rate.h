@@ -104,7 +104,7 @@ void quicly_ratemeter_on_ack(quicly_ratemeter_t *meter, double now, uint64_t byt
 /**
  * Returns the delivery rate estimate
  */
-void quicly_ratemeter_report(quicly_ratemeter_t *meter, quicly_rate_t *rate);
+void quicly_ratemeter_report(const quicly_ratemeter_t *meter, quicly_rate_t *rate);
 
 /* inline definitions */
 
