@@ -41,6 +41,12 @@ quicly_cid_encryptor_t *quicly_new_default_cid_encryptor(ptls_cipher_algorithm_t
                                                          ptls_cipher_algorithm_t *reset_token_cipher, ptls_hash_algorithm_t *hash,
                                                          ptls_iovec_t key);
 /**
+ * instantiates a CID cipher with explicit wire length (`8`, `12`, `16`, or `19` bytes; `12` and `19` require QUICLB and encode
+ * `cid_gen` for slot recycling while `16` and `19` preserve the full 64-bit `node_id`)
+ */
+quicly_cid_encryptor_t *quicly_new_cid_encryptor(ptls_cipher_algorithm_t *cid_cipher, ptls_cipher_algorithm_t *reset_token_cipher,
+                                                 ptls_hash_algorithm_t *hash, ptls_iovec_t key, size_t cid_len);
+/**
  *
  */
 void quicly_free_default_cid_encryptor(quicly_cid_encryptor_t *self);
