@@ -2120,7 +2120,8 @@ int main(int argc, char **argv)
         return 1;
     }
     fcntl(fd, F_SETFL, O_NONBLOCK);
-    {
+    if (ctx.tls->certificates.count != 0) {
+        /* Only the server sets this. If a client did, the ephemeral port it is given could be one being used by another client. */
         int on = 1;
         if (setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on)) != 0) {
             perror("setsockopt(SO_REUSEADDR) failed");
