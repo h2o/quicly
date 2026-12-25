@@ -216,7 +216,8 @@ int quicly_streambuf_create(quicly_stream_t *stream, size_t sz)
     if ((sbuf = malloc(sz)) == NULL)
         return PTLS_ERROR_NO_MEMORY;
     quicly_sendbuf_init(&sbuf->egress);
-    ptls_buffer_init(&sbuf->ingress, "", 0);
+    ptls_buffer_init(&sbuf->ingress.buf, "", 0);
+    sbuf->ingress.shift_pending = 0;
     if (sz != sizeof(*sbuf))
         memset((char *)sbuf + sizeof(*sbuf), 0, sz - sizeof(*sbuf));
 
@@ -229,7 +230,7 @@ void quicly_streambuf_destroy(quicly_stream_t *stream, quicly_error_t err)
     quicly_streambuf_t *sbuf = stream->data;
 
     quicly_sendbuf_dispose(&sbuf->egress);
-    ptls_buffer_dispose(&sbuf->ingress);
+    ptls_buffer_dispose(&sbuf->ingress.buf);
     free(sbuf);
     stream->data = NULL;
 }
@@ -268,8 +269,29 @@ quicly_error_t quicly_streambuf_egress_reset(quicly_stream_t *stream, quicly_err
     return quicly_stream_sync_sendbuf(stream, 1);
 }
 
+void quicly_streambuf_ingress_shift(quicly_stream_t *stream, size_t delta)
+{
+    quicly_streambuf_t *sbuf = stream->data;
+    ptls_buffer_t *buf = &sbuf->ingress.buf;
+
+    assert(delta <= buf->off - sbuf->ingress.shift_pending);
+    sbuf->ingress.shift_pending += delta;
+
+    /* Move the remaining bytes only when they are no more than the bytes being removed, so that the total amount of bytes moved
+     * does not exceed the amount received. Otherwise, when a stream has many gaps, all the bytes above would be moved each time a
+     * gap is filled. */
+    size_t remaining = buf->off - sbuf->ingress.shift_pending;
+    if (remaining <= sbuf->ingress.shift_pending) {
+        memmove(buf->base, buf->base + sbuf->ingress.shift_pending, remaining);
+        buf->off = remaining;
+        sbuf->ingress.shift_pending = 0;
+    }
+
+    quicly_stream_sync_recvbuf(stream, delta);
+}
+
 int quicly_streambuf_ingress_receive(quicly_stream_t *stream, size_t off, const void *src, size_t len)
 {
     quicly_streambuf_t *sbuf = stream->data;
-    return quicly_recvbuf_receive(stream, &sbuf->ingress, off, src, len);
+    return quicly_recvbuf_receive(stream, &sbuf->ingress.buf, sbuf->ingress.shift_pending + off, src, len);
 }

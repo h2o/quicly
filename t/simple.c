@@ -134,7 +134,7 @@ static void simple_http(void)
     server_streambuf = server_stream->data;
     ok(quicly_recvstate_transfer_complete(&server_stream->recvstate));
     ok(server_streambuf->error_received.reset_stream == -1);
-    ok(buffer_is(&server_streambuf->super.ingress, req));
+    ok(ingress_is(&server_streambuf->super, req));
     quicly_streambuf_egress_write(server_stream, resp, strlen(resp));
     quicly_streambuf_egress_shutdown(server_stream);
     ok(quicly_num_streams(server) == 1);
@@ -144,7 +144,7 @@ static void simple_http(void)
 
     ok(client_streambuf->is_detached);
     ok(client_streambuf->error_received.reset_stream == -1);
-    ok(buffer_is(&client_streambuf->super.ingress, resp));
+    ok(ingress_is(&client_streambuf->super, resp));
     ok(quicly_num_streams(client) == 0);
     ok(!server_streambuf->is_detached);
 
@@ -214,7 +214,7 @@ static void test_send_then_close(void)
     server_stream = quicly_get_stream(server, client_stream->stream_id);
     assert(server_stream != NULL);
     server_streambuf = server_stream->data;
-    ok(buffer_is(&server_streambuf->super.ingress, "hello"));
+    ok(ingress_is(&server_streambuf->super, "hello"));
     quicly_streambuf_ingress_shift(server_stream, 5);
 
     quic_now += QUICLY_DELAYED_ACK_TIMEOUT;
@@ -230,7 +230,7 @@ static void test_send_then_close(void)
     ok(quicly_sendstate_is_fully_inflight(&client_stream->sendstate));
 
     ok(quicly_recvstate_transfer_complete(&server_stream->recvstate));
-    ok(buffer_is(&server_streambuf->super.ingress, ""));
+    ok(ingress_is(&server_streambuf->super, ""));
     quicly_streambuf_egress_shutdown(server_stream);
 
     quic_now += QUICLY_DELAYED_ACK_TIMEOUT;
@@ -263,7 +263,7 @@ static void test_reset_after_close(void)
     server_stream = quicly_get_stream(server, client_stream->stream_id);
     assert(server_stream != NULL);
     server_streambuf = server_stream->data;
-    ok(buffer_is(&server_streambuf->super.ingress, "hello"));
+    ok(ingress_is(&server_streambuf->super, "hello"));
     quicly_streambuf_ingress_shift(server_stream, 5);
 
     quicly_streambuf_egress_write(client_stream, "world", 5);
@@ -274,7 +274,7 @@ static void test_reset_after_close(void)
 
     transmit(client, server);
 
-    ok(buffer_is(&server_streambuf->super.ingress, ""));
+    ok(ingress_is(&server_streambuf->super, ""));
     ok(quicly_recvstate_transfer_complete(&server_stream->recvstate));
 
     quicly_streambuf_egress_shutdown(server_stream);
@@ -322,7 +322,7 @@ static void test_flatten_error_after_close(void)
     assert(server_stream != NULL);
     server_streambuf = server_stream->data;
     ok(server_streambuf->error_received.reset_stream == QUICLY_ERROR_FROM_APPLICATION_ERROR_CODE(54321));
-    ok(buffer_is(&server_streambuf->super.ingress, ""));
+    ok(ingress_is(&server_streambuf->super, ""));
     /* STOP_SENDING is also sent, upon which the server resets its sending side */
     ok(server_streambuf->error_received.stop_sending == QUICLY_ERROR_FROM_APPLICATION_ERROR_CODE(54321));
 
@@ -369,7 +369,7 @@ static void tiny_stream_window(void)
     server_stream = quicly_get_stream(server, client_stream->stream_id);
     ok(server_stream != NULL);
     server_streambuf = server_stream->data;
-    ok(buffer_is(&server_streambuf->super.ingress, "hell"));
+    ok(ingress_is(&server_streambuf->super, "hell"));
     quicly_streambuf_ingress_shift(server_stream, 3);
 
     transmit(server, client);
@@ -378,13 +378,13 @@ static void tiny_stream_window(void)
     quicly_get_stats(client, &stats);
     ok(stats.num_frames_sent.stream_data_blocked == 2);
 
-    ok(buffer_is(&server_streambuf->super.ingress, "lo w"));
+    ok(ingress_is(&server_streambuf->super, "lo w"));
     quicly_streambuf_ingress_shift(server_stream, 4);
 
     transmit(server, client);
     transmit(client, server);
 
-    ok(buffer_is(&server_streambuf->super.ingress, "orld"));
+    ok(ingress_is(&server_streambuf->super, "orld"));
     ok(quicly_recvstate_transfer_complete(&server_stream->recvstate));
 
     quicly_request_stop(client_stream, QUICLY_ERROR_FROM_APPLICATION_ERROR_CODE(1234567));
@@ -447,7 +447,7 @@ static void test_reset_during_loss(void)
     server_stream = quicly_get_stream(server, client_stream->stream_id);
     ok(server_stream != NULL);
     server_streambuf = server_stream->data;
-    ok(buffer_is(&server_streambuf->super.ingress, "hell"));
+    ok(ingress_is(&server_streambuf->super, "hell"));
     quicly_streambuf_ingress_shift(server_stream, 4);
 
     /* transmit ack */
@@ -628,13 +628,13 @@ static void tiny_connection_window(void)
     server_stream = quicly_get_stream(server, client_stream->stream_id);
     ok(server_stream != NULL);
     server_streambuf = server_stream->data;
-    ok(buffer_is(&server_streambuf->super.ingress, testdata));
+    ok(ingress_is(&server_streambuf->super, testdata));
     quicly_streambuf_ingress_shift(server_stream, strlen(testdata));
 
     for (i = 1; i < 16; ++i) {
         transmit(server, client);
         transmit(client, server);
-        ok(buffer_is(&server_streambuf->super.ingress, testdata));
+        ok(ingress_is(&server_streambuf->super, testdata));
         quicly_streambuf_ingress_shift(server_stream, strlen(testdata));
     }
 
@@ -693,7 +693,7 @@ static void test_reliable_reset(int deliver_in_order)
     ok(quicly_receive(server, NULL, &fake_address.sa, &decoded) == 0);
     ok(quicly_recvstate_transfer_complete(&server_stream->recvstate));
     ok(server_streambuf->error_received.reset_on_receive == QUICLY_ERROR_FROM_APPLICATION_ERROR_CODE(1234567));
-    ok(buffer_is(&server_streambuf->super.ingress, "hello"));
+    ok(ingress_is(&server_streambuf->super, "hello"));
 
     /* the final size is charged to connection-level flow control exactly once */
     ok(max_data_is_equal(client, server));
@@ -727,7 +727,7 @@ static void test_reliable_reset_pending(void)
     ok(after.num_frames_sent.reset_stream_at == before.num_frames_sent.reset_stream_at + 1);
     ok(after.num_frames_sent.reset_stream == before.num_frames_sent.reset_stream);
     ok(quicly_recvstate_transfer_complete(&server_stream->recvstate));
-    ok(buffer_is(&server_streambuf->super.ingress, "abcd"));
+    ok(ingress_is(&server_streambuf->super, "abcd"));
     /* had a FIN been sent, the transfer would have completed before the reset arrived, leaving it unreported */
     ok(server_streambuf->error_received.reset_on_receive == QUICLY_ERROR_FROM_APPLICATION_ERROR_CODE(1234567));
     ok(max_data_is_equal(client, server));
@@ -781,7 +781,7 @@ static void test_reliable_reset_tail(void)
     ok(quicly_recvstate_transfer_complete(&server_stream->recvstate));
     ok(server_stream->recvstate.eos == 5);
     ok(server_streambuf->error_received.reset_on_receive == QUICLY_ERROR_FROM_APPLICATION_ERROR_CODE(1234567));
-    ok(buffer_is(&server_streambuf->super.ingress, "hello"));
+    ok(ingress_is(&server_streambuf->super, "hello"));
 
     /* the ten bytes are charged to connection-level flow control on both ends */
     ok(max_data_is_equal(client, server));
@@ -1012,7 +1012,7 @@ static void test_reliable_reset_after_fin(void)
     ok(quicly_receive(server, NULL, &fake_address.sa, &decoded) == 0);
     ok(quicly_recvstate_transfer_complete(&server_stream->recvstate));
     ok(server_streambuf->error_received.reset_on_receive == QUICLY_ERROR_FROM_APPLICATION_ERROR_CODE(1234567));
-    ok(buffer_is(&server_streambuf->super.ingress, "hello"));
+    ok(ingress_is(&server_streambuf->super, "hello"));
 
     /* The acknowledgement of the FIN does not stand in for that of the reset, the marker being tracked by what it tells the peer
      * rather than by the offset it sits at; the send side is complete only once both have arrived. */
@@ -1092,7 +1092,7 @@ static void test_reliable_reset_stop_sending(void)
     ok(after.num_frames_sent.stream == before.num_frames_sent.stream);
     ok(quicly_recvstate_transfer_complete(&server_stream->recvstate));
     ok(server_streambuf->error_received.reset_stream == QUICLY_ERROR_FROM_APPLICATION_ERROR_CODE(1234567));
-    ok(buffer_is(&server_streambuf->super.ingress, "hello"));
+    ok(ingress_is(&server_streambuf->super, "hello"));
     ok(max_data_is_equal(client, server));
 }
 
