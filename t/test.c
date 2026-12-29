@@ -545,9 +545,10 @@ size_t decode_packets(quicly_decoded_packet_t *decoded, struct iovec *raw, size_
     return dc;
 }
 
-int buffer_is(ptls_buffer_t *buf, const char *s)
+int ingress_is(quicly_streambuf_t *sbuf, const char *s)
 {
-    return buf->off == strlen(s) && memcmp(buf->base, s, buf->off) == 0;
+    size_t len = sbuf->ingress.buf.off - sbuf->ingress.shift_pending;
+    return len == strlen(s) && memcmp(sbuf->ingress.buf.base + sbuf->ingress.shift_pending, s, len) == 0;
 }
 
 static size_t transmit_with_ecn(quicly_conn_t *src, quicly_conn_t *dst, uint8_t ecn)
@@ -2201,7 +2202,7 @@ static void retransmit_trigger_max_data(quicly_conn_t *client, quicly_conn_t *se
     transmit(client, server);
     quicly_stream_t *server_stream = quicly_get_stream(server, stream->stream_id);
     ok(server_stream != NULL);
-    quicly_streambuf_ingress_shift(server_stream, ((quicly_streambuf_t *)server_stream->data)->ingress.off);
+    quicly_streambuf_ingress_shift(server_stream, quicly_streambuf_ingress_get(server_stream).len);
 }
 
 /* client writes more than the windows permit */
@@ -2418,7 +2419,7 @@ static void test_retransmit_max_stream_data_lower_window(void)
     transmit(client, server);
     server_stream = quicly_get_stream(server, client_stream->stream_id);
     ok(server_stream != NULL);
-    ok(((quicly_streambuf_t *)server_stream->data)->ingress.off == sizeof(data));
+    ok(quicly_streambuf_ingress_get(server_stream).len == sizeof(data));
     quicly_streambuf_ingress_shift(server_stream, sizeof(data));
 
     /* send the MAX_STREAM_DATA update, dropping the datagrams */
@@ -2713,7 +2714,7 @@ static void test_lower_receive_window(void)
     quicly_streambuf_egress_write(server_stream, buf, sizeof(buf));
     transmit(server, client);
     ok(quicly_get_state(client) == QUICLY_STATE_CONNECTED);
-    ok(((quicly_streambuf_t *)client_stream->data)->ingress.off == sizeof(buf));
+    ok(quicly_streambuf_ingress_get(client_stream).len == sizeof(buf));
 
     /* make the server send one more byte, which exceeds the advertised limit */
     server_stream->_send_aux.max_stream_data = sizeof(buf) + 1;
@@ -2943,7 +2944,7 @@ static void test_reset_stream_at_data_above(void)
     ok(stream->recvstate.eos == 5);
     ok(quicly_recvstate_bytes_available(&stream->recvstate) == 5);
     ok(quicly_streambuf_ingress_get(stream).len == 5);
-    ok(buffer_is(&streambuf->super.ingress, "01234"));
+    ok(ingress_is(&streambuf->super, "01234"));
     ok(streambuf->error_received.reset_on_receive == QUICLY_ERROR_FROM_APPLICATION_ERROR_CODE(11));
 
     quicly_free(client);
@@ -3143,6 +3144,54 @@ static void test_stop_sending_after_fin(int fin_state)
         transmit(server, client);
         ok(quicly_sendstate_transfer_complete(&stream->sendstate));
     }
+
+    quicly_free(client);
+    quicly_free(server);
+}
+
+static int ingress_get_is(quicly_stream_t *stream, const char *s)
+{
+    ptls_iovec_t data = quicly_streambuf_ingress_get(stream);
+    return data.len == strlen(s) && memcmp(data.base, s, data.len) == 0;
+}
+
+/**
+ * Bytes above a gap stay readable at the correct position as the bytes below are shifted out, while being moved only once at least
+ * as many bytes have been shifted out.
+ */
+static void test_ingress_shift_below_gap(void)
+{
+    /* STREAM(id=0, off=0, len=1), STREAM(id=0, off=2, len=8); STREAM(id=0, off=1, len=1); STREAM(id=0, off=10, len=2) */
+    static const uint8_t around_gap[] = {0x0e, 0x00, 0x00, 0x01, '0', 0x0e, 0x00, 0x02, 0x08, '2', '3', '4', '5', '6', '7', '8', '9'};
+    static const uint8_t gap[] = {0x0e, 0x00, 0x01, 0x01, '1'};
+    static const uint8_t next[] = {0x0e, 0x00, 0x0a, 0x02, 'a', 'b'};
+    quicly_conn_t *client, *server;
+    quicly_stream_t *stream;
+
+    test_setup_connected_peers(&client, &server);
+
+    ok(inject_frames(server, around_gap, sizeof(around_gap)) == 0);
+    ok((stream = quicly_get_stream(server, 0)) != NULL);
+    quicly_streambuf_t *sbuf = stream->data;
+    ok(ingress_get_is(stream, "0"));
+    quicly_streambuf_ingress_shift(stream, 1);
+    ok(ingress_get_is(stream, ""));
+    ok(sbuf->ingress.shift_pending == 1);
+
+    ok(inject_frames(server, gap, sizeof(gap)) == 0);
+    ok(ingress_get_is(stream, "123456789"));
+    quicly_streambuf_ingress_shift(stream, 3);
+    ok(ingress_get_is(stream, "456789"));
+    ok(sbuf->ingress.shift_pending == 4);
+
+    /* now that half of the bytes held have been shifted out, the rest is moved */
+    quicly_streambuf_ingress_shift(stream, 1);
+    ok(ingress_get_is(stream, "56789"));
+    ok(sbuf->ingress.shift_pending == 0);
+    ok(sbuf->ingress.buf.off == 5);
+
+    ok(inject_frames(server, next, sizeof(next)) == 0);
+    ok(ingress_get_is(stream, "56789ab"));
 
     quicly_free(client);
     quicly_free(server);
@@ -3357,7 +3406,7 @@ static void test_reset_completing_transfer(int reliable_size, int is_reset_strea
         ok(inject_frames(server, reset, sizeof(reset)) == 0);
     }
     ok(quicly_recvstate_transfer_complete(&stream->recvstate));
-    ok(buffer_is(&streambuf->super.ingress, "abc"));
+    ok(ingress_is(&streambuf->super, "abc"));
     if (reliable_size != 0 || null_on_receive_reset) {
         ok(streambuf->error_received.reset_on_receive == QUICLY_ERROR_FROM_APPLICATION_ERROR_CODE(11));
         ok(streambuf->error_received.reset_stream == -1);
@@ -3855,6 +3904,7 @@ int main(int argc, char **argv)
     subtest("reset-stream-at-data-above", test_reset_stream_at_data_above);
     subtest("reset-stream-at-gap-above", test_reset_stream_at_gap_above);
     subtest("reset-stream-at-after-fin", test_reset_stream_at_after_fin);
+    subtest("ingress-shift-below-gap", test_ingress_shift_below_gap);
     subtest("fin-below-received", test_fin_below_received);
     subtest("ingress-credit-exhaustive", test_ingress_credit_exhaustive);
     subtest("reset-stream-at-completing", test_reset_completing_transfer, 3, 1, 0);

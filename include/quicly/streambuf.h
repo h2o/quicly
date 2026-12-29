@@ -118,7 +118,16 @@ int quicly_recvbuf_receive(quicly_stream_t *stream, ptls_buffer_t *rb, size_t of
  */
 typedef struct st_quicly_streambuf_t {
     quicly_sendbuf_t egress;
-    ptls_buffer_t ingress;
+    /**
+     * Applications should access the received data through `quicly_streambuf_ingress_get`.
+     */
+    struct {
+        ptls_buffer_t buf;
+        /**
+         * number of bytes at the beginning of `buf` that have been shifted out but are yet to be removed from `buf`
+         */
+        size_t shift_pending;
+    } ingress;
 } quicly_streambuf_t;
 
 int quicly_streambuf_create(quicly_stream_t *stream, size_t sz);
@@ -132,7 +141,7 @@ int quicly_streambuf_egress_shutdown(quicly_stream_t *stream);
  * Resets the stream while making sure that all bytes up to `reliable_size` are received.
  */
 quicly_error_t quicly_streambuf_egress_reset(quicly_stream_t *stream, quicly_error_t err, uint64_t reliable_size);
-static void quicly_streambuf_ingress_shift(quicly_stream_t *stream, size_t delta);
+void quicly_streambuf_ingress_shift(quicly_stream_t *stream, size_t delta);
 static ptls_iovec_t quicly_streambuf_ingress_get(quicly_stream_t *stream);
 /**
  * Writes given data into `quicly_stream_buf_t::ingress` and returns 0 if successful. Upon failure, `quicly_close` is called
@@ -166,16 +175,12 @@ inline int quicly_streambuf_egress_write_vec(quicly_stream_t *stream, quicly_sen
     return quicly_sendbuf_write_vec(stream, &sbuf->egress, vec);
 }
 
-inline void quicly_streambuf_ingress_shift(quicly_stream_t *stream, size_t delta)
-{
-    quicly_streambuf_t *sbuf = (quicly_streambuf_t *)stream->data;
-    quicly_recvbuf_shift(stream, &sbuf->ingress, delta);
-}
-
 inline ptls_iovec_t quicly_streambuf_ingress_get(quicly_stream_t *stream)
 {
     quicly_streambuf_t *sbuf = (quicly_streambuf_t *)stream->data;
-    return quicly_recvbuf_get(stream, &sbuf->ingress);
+    ptls_iovec_t data = quicly_recvbuf_get(stream, &sbuf->ingress.buf);
+    data.base += sbuf->ingress.shift_pending;
+    return data;
 }
 
 #ifdef __cplusplus
