@@ -256,6 +256,10 @@ struct st_quicly_conn_path_t {
      */
     uint8_t address_validated : 1;
     /**
+     * next packet number after the last non-probing packet that selected this path, or zero if none
+     */
+    uint64_t non_probing_pn_plus1;
+    /**
      * number of packets being sent / received on the path
      */
     struct {
@@ -284,6 +288,10 @@ struct st_quicly_conn_t {
      * `paths[0]` is the non-probing path that is guaranteed to exist, others are backups that may be NULL
      */
     struct st_quicly_conn_path_t *paths[QUICLY_LOCAL_ACTIVE_CONNECTION_ID_LIMIT];
+    /**
+     * one past the largest non-probing packet number, even if its path was discarded
+     */
+    uint64_t largest_non_probing_pn_plus1;
     /**
      * the initial context
      */
@@ -8166,9 +8174,13 @@ static quicly_error_t do_receive(quicly_conn_t *conn, struct sockaddr *dest_addr
     case QUICLY_EPOCH_1RTT:
         if (!is_ack_only && should_send_max_data(conn))
             conn->egress.pending_flows |= QUICLY_PENDING_FLOW_OTHERS_BIT;
-        /* switch active path to current path, if current path is validated and not probe-only */
+        /* RFC 9000, Section 9.3: only the highest-numbered non-probing packet selects a path. A later PATH_RESPONSE
+         * can complete validation without changing that selection. */
+        if (!is_probe_only && pn >= conn->largest_non_probing_pn_plus1)
+            conn->largest_non_probing_pn_plus1 = conn->paths[path_index]->non_probing_pn_plus1 = pn + 1;
         if (path_index != 0 && conn->paths[path_index]->path_challenge.send_at == INT64_MAX &&
-            !conn->paths[path_index]->probe_only) {
+            conn->largest_non_probing_pn_plus1 != 0 &&
+            conn->paths[path_index]->non_probing_pn_plus1 == conn->largest_non_probing_pn_plus1) {
             if ((ret = promote_path(conn, path_index)) != 0)
                 goto Exit;
             /* the promoting packet is what decides whether the new primary path is an inferior one; promotions of ordinary
