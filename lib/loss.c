@@ -23,8 +23,8 @@
 #include "quicly/loss.h"
 
 /**
- * Maximum number of packets that are not ack-eliciting to be retained. As the peer might never acknowledge them, and as the expiration
- * time depends on the RTT which is under the influence of the peer, they have to be bounded by count too.
+ * Maximum number of packets that are not ack-eliciting to be retained. As the peer might never acknowledge them, and as the
+ * expiration time depends on the RTT which is under the influence of the peer, they have to be bounded by count too.
  */
 #define MAX_NON_ACK_ELICITING_PACKETS 1024
 
@@ -41,9 +41,8 @@ quicly_error_t quicly_loss_init_sentmap_iter(quicly_loss_t *loss, quicly_sentmap
     const quicly_sent_packet_t *sent;
     /* When there are too many packets that are not ack-eliciting, retire the older half at once so that the cost of skipping other
      * packets is amortized. */
-    size_t non_ack_eliciting_target = loss->sentmap.num_packets_non_ack_eliciting > MAX_NON_ACK_ELICITING_PACKETS
-                                          ? MAX_NON_ACK_ELICITING_PACKETS / 2
-                                          : SIZE_MAX;
+    size_t non_ack_eliciting_target =
+        loss->sentmap.num_packets_non_ack_eliciting > MAX_NON_ACK_ELICITING_PACKETS ? MAX_NON_ACK_ELICITING_PACKETS / 2 : SIZE_MAX;
     int expired;
     while ((expired = (sent = quicly_sentmap_get(iter))->sent_at <= retire_before) ||
            loss->sentmap.num_packets_non_ack_eliciting > non_ack_eliciting_target) {

@@ -5785,8 +5785,8 @@ static quicly_error_t do_send(quicly_conn_t *conn, quicly_send_context_t *s)
         conn->super.stats.num_initial_handshake_exceeded++;
         goto CloseNow;
     }
-    { /* Retire old entries of the sentmap. When only ACKs are being sent and the peer does not acknowledge them, neither receipt of an
-       * ACK nor the loss timer does that. */
+    { /* Retire old entries of the sentmap. When only ACKs are being sent and the peer does not acknowledge them, neither receipt of
+       * an ACK nor the loss timer does that. */
         quicly_sentmap_iter_t iter;
         if ((ret = init_acks_iter(conn, &iter)) != 0)
             goto Exit;
