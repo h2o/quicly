@@ -3598,6 +3598,51 @@ static void do_test_migration_during_handshake(int second_flight_from_orig_addre
     quicly_free(server);
 }
 
+static void test_unacked_acks(void)
+{
+    quicly_conn_t *client, *server;
+    quicly_send_context_t s;
+    struct iovec datagram, datagrams[4];
+    uint8_t buf[quic_ctx.transport_params.max_udp_payload_size],
+        server_buf[PTLS_ELEMENTSOF(datagrams) * quic_ctx.transport_params.max_udp_payload_size];
+    quicly_decoded_packet_t decoded;
+    quicly_address_t dest, src;
+    size_t num_datagrams, max_packets = 0;
+    int all_ok = 1;
+
+    test_setup_connected_peers(&client, &server);
+
+    /* a peer can make the RTT look large by delaying its ACKs */
+    server->egress.loss.rtt.smoothed = 10000;
+
+    /* the client sends PINGs with gaps in packet numbers, and never acknowledges what the server sends */
+    for (size_t i = 0; i < 10000; ++i) {
+        test_setup_send_context(client, &s, &datagram, buf, sizeof(buf));
+        client->egress.packet_number += 300;
+        do_allocate_frame(client, &s, 1, ALLOCATE_FRAME_TYPE_ACK_ELICITING);
+        *s.dst++ = QUICLY_FRAME_TYPE_PING;
+        commit_send_packet(client, &s, 0);
+        unlock_now(client);
+        if (decode_packets(&decoded, &datagram, 1) != 1 || quicly_receive(server, NULL, &fake_address.sa, &decoded) != 0)
+            all_ok = 0;
+
+        num_datagrams = PTLS_ELEMENTSOF(datagrams);
+        if (quicly_send(server, &dest, &src, datagrams, &num_datagrams, server_buf, sizeof(server_buf)) != 0)
+            all_ok = 0;
+        if (max_packets < server->egress.loss.sentmap.num_packets)
+            max_packets = server->egress.loss.sentmap.num_packets;
+        ++quic_now;
+    }
+    ok(all_ok);
+    ok(quicly_get_state(server) == QUICLY_STATE_CONNECTED);
+    note("server sent %" PRIu64 " ACK frames, retained up to %zu packets", server->super.stats.num_frames_sent.ack, max_packets);
+    ok(server->super.stats.num_frames_sent.ack > 9000);
+    ok(max_packets < 1100);
+
+    quicly_free(client);
+    quicly_free(server);
+}
+
 static void test_migration_during_handshake(void)
 {
     subtest("migrate-before-2nd", do_test_migration_during_handshake, 0);
@@ -3923,6 +3968,7 @@ int main(int argc, char **argv)
     subtest("stream-open-refused", test_stream_open_refused);
     subtest("lower-receive-window", test_lower_receive_window);
     subtest("state-exhaustion", test_state_exhaustion);
+    subtest("unacked-acks", test_unacked_acks);
     subtest("migration-during-handshake", test_migration_during_handshake);
     subtest("path-validation-spoofed", test_path_validation_spoofed);
     subtest("pto-with-backup-path-probe", test_pto_with_backup_path_probe);
