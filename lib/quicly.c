@@ -5785,6 +5785,12 @@ static quicly_error_t do_send(quicly_conn_t *conn, quicly_send_context_t *s)
         conn->super.stats.num_initial_handshake_exceeded++;
         goto CloseNow;
     }
+    { /* Retire old entries of the sentmap. When only ACKs are being sent and the peer does not acknowledge them, neither receipt of
+       * an ACK nor the loss timer does that. */
+        quicly_sentmap_iter_t iter;
+        if ((ret = init_acks_iter(conn, &iter)) != 0)
+            goto Exit;
+    }
     /* loss recovery runs only on the primary path, as the packets being sent in response are sent only on that path */
     if (s->path_index == 0 && conn->egress.loss.alarm_at <= conn->stash.now) {
         if ((ret = quicly_loss_on_alarm(&conn->egress.loss, conn->stash.now, conn->super.remote.transport_params.max_ack_delay,

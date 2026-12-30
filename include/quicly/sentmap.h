@@ -220,6 +220,10 @@ struct st_quicly_sentmap_t {
      */
     size_t num_packets_largest;
     /**
+     * number of packets contained that are not ack-eliciting; the peer might never acknowledge them
+     */
+    size_t num_packets_non_ack_eliciting;
+    /**
      * bytes in-flight
      */
     size_t bytes_in_flight;
@@ -304,6 +308,8 @@ inline void quicly_sentmap_commit(quicly_sentmap_t *map, uint16_t bytes_in_fligh
         map->_pending_packet->data.packet.ack_eliciting = 1;
         map->_pending_packet->data.packet.cc_bytes_in_flight = bytes_in_flight;
         map->bytes_in_flight += bytes_in_flight;
+    } else {
+        ++map->num_packets_non_ack_eliciting;
     }
     map->_pending_packet->data.packet.frames_in_flight = 1;
     if (promoted_path)

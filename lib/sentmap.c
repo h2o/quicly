@@ -158,6 +158,8 @@ quicly_error_t quicly_sentmap_update(quicly_sentmap_t *map, quicly_sentmap_iter_
     if (should_discard) {
         discard_entry(map, iter);
         --map->num_packets;
+        if (!packet.ack_eliciting)
+            --map->num_packets_non_ack_eliciting;
     }
     for (next_entry(iter); iter->p->acked != quicly_sentmap__type_packet; next_entry(iter)) {
         if (should_notify && (ret = iter->p->acked(map, &packet, event == QUICLY_SENTMAP_EVENT_ACKED, iter->p)) != 0)

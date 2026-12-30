@@ -22,6 +22,12 @@
 #include <math.h>
 #include "quicly/loss.h"
 
+/**
+ * Maximum number of packets that are not ack-eliciting to be retained. As the peer might never acknowledge them, and as the
+ * expiration time depends on the RTT which is under the influence of the peer, they have to be bounded by count too.
+ */
+#define MAX_NON_ACK_ELICITING_PACKETS 1024
+
 quicly_error_t quicly_loss_init_sentmap_iter(quicly_loss_t *loss, quicly_sentmap_iter_t *iter, int64_t now, uint32_t max_ack_delay,
                                              int is_closing)
 {
@@ -33,10 +39,16 @@ quicly_error_t quicly_loss_init_sentmap_iter(quicly_loss_t *loss, quicly_sentmap
      * below 32 packets. This exception (the threshold of 32) exists to be capable of recognizing excessively late-ACKs when under
      * heavy loss; in such case, 32 is more than enough, yet small enough that the memory footprint does not matter. */
     const quicly_sent_packet_t *sent;
-    while ((sent = quicly_sentmap_get(iter))->sent_at <= retire_before) {
+    /* When there are too many packets that are not ack-eliciting, retire the older half at once so that the cost of skipping other
+     * packets is amortized. */
+    size_t non_ack_eliciting_target =
+        loss->sentmap.num_packets_non_ack_eliciting > MAX_NON_ACK_ELICITING_PACKETS ? MAX_NON_ACK_ELICITING_PACKETS / 2 : SIZE_MAX;
+    int expired;
+    while ((expired = (sent = quicly_sentmap_get(iter))->sent_at <= retire_before) ||
+           loss->sentmap.num_packets_non_ack_eliciting > non_ack_eliciting_target) {
         if (!is_closing && loss->sentmap.num_packets < 32)
             break;
-        if (sent->cc_bytes_in_flight != 0) {
+        if (sent->cc_bytes_in_flight != 0 || (!expired && sent->ack_eliciting)) {
             /* cannot retire packets with cc_bytes_in_flight, but we may find retirable ones later in the map */
             quicly_sentmap_skip(iter);
             continue;
