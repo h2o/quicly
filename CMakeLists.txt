@@ -49,6 +49,8 @@ SET(PICOTLS_OPENSSL_FILES
 SET(QUICLY_LIBRARY_FILES
     lib/bplus_ranges.c
     lib/frame.c
+    lib/cc-bbr.c
+    lib/picoquic-bbr.c
     lib/cc-cubic.c
     lib/cc-pico.c
     lib/defaults.c
@@ -145,7 +147,7 @@ ADD_CUSTOM_TARGET(check
          WITH_DTRACE=${WITH_DTRACE} \
          exec prove --exec 'sh -c' -v ${CMAKE_CURRENT_BINARY_DIR}/*.t t/*.t"
     WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
-    DEPENDS cli udpfw test.t
+    DEPENDS cli udpfw test.t simulator
     VERBATIM)
 
 IF (CMAKE_SYSTEM_NAME STREQUAL "Linux")

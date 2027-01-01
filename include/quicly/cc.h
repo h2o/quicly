@@ -36,6 +36,7 @@ extern "C" {
 #include "quicly/constants.h"
 #include "quicly/pacer.h"
 #include "quicly/loss.h"
+#include "quicly/cc-bbr.h"
 
 #define QUICLY_MIN_CWND 2
 /**
@@ -287,6 +288,10 @@ typedef struct st_quicly_cc_t {
      */
     uint32_t ssthresh;
     /**
+     * Controller-supplied pacing rate in bytes per millisecond; 0 means derive it from cwnd/SRTT.
+     */
+    uint32_t pacing_rate;
+    /**
      * Packet number indicating end of recovery period, if in recovery.
      */
     uint64_t recovery_end;
@@ -374,6 +379,31 @@ typedef struct st_quicly_cc_t {
              */
             int64_t last_sent_time;
         } cubic;
+        /**
+         * State for the BBR congestion controller.
+         */
+        struct {
+            /**
+             * picoquic connection wrapper; only cc-bbr.c dereferences it.
+             */
+            void *path;
+            /**
+             * Latest observe() word; QUICLY_CC_BBR_OBSERVED_STATE gives the current state.
+             */
+            uint64_t cc_state;
+            /**
+             * BBR's bandwidth estimate, bytes/sec.
+             */
+            uint64_t bw;
+            /**
+             * Number of times Startup was entered, including the first.
+             */
+            uint32_t startups;
+            /**
+             * Number of times ProbeRTT was entered.
+             */
+            uint32_t probe_rtts;
+        } bbr;
     } state;
     /**
      * jumpstart state
@@ -469,21 +499,25 @@ struct st_quicly_cc_type_t {
      * @param bytes  bytes newly acknowledged; can be zero
      * @param l4s    increase of the ECN counters (can be zero) if L4S is used, otherwise NULL. A CC that supports L4S adopts the
      *               scalable response once CE is reported, and abandons it once NULL is passed (i.e., ECN has been disabled).
+     * @param bbr_params  send-time state of the newest acked packet, NULL when no packet was newly acked
      */
     void (*cc_on_acked)(quicly_cc_t *cc, const quicly_loss_t *loss, uint32_t bytes, uint64_t largest_acked, uint32_t inflight,
-                        int cc_limited, uint64_t next_pn, int64_t now, uint32_t max_udp_payload_size,
-                        const quicly_cc_ecn_counts_t *l4s);
+                        int cc_limited, uint64_t next_pn, double now, uint32_t max_udp_payload_size,
+                        const quicly_cc_ecn_counts_t *l4s, const quicly_cc_bbr_ack_params_t *bbr_params);
     /**
      * Called when a packet is detected as lost.
      * @param bytes    bytes declared lost, or zero iff ECN_CE is observed
      * @param next_pn  the next unsent packet number, used for setting the recovery window
+     * @param bbr_params  the lost packet's snapshots, for BBR; NULL when ECN_CE is observed
      */
-    void (*cc_on_lost)(quicly_cc_t *cc, const quicly_loss_t *loss, uint32_t bytes, uint64_t lost_pn, uint64_t next_pn, int64_t now,
-                       uint32_t max_udp_payload_size);
+    void (*cc_on_lost)(quicly_cc_t *cc, const quicly_loss_t *loss, uint32_t bytes, uint64_t lost_pn, uint64_t next_pn, double now,
+                       uint32_t max_udp_payload_size, const quicly_cc_bbr_loss_params_t *bbr_params);
     /**
      * Called after a packet is sent.
+     * @param next_pn      the packet number after the one just sent
+     * @param app_limited  if the sender had nothing more to send when this packet went out
      */
-    void (*cc_on_sent)(quicly_cc_t *cc, const quicly_loss_t *loss, uint32_t bytes, int64_t now);
+    void (*cc_on_sent)(quicly_cc_t *cc, const quicly_loss_t *loss, uint32_t bytes, uint64_t next_pn, double now, int app_limited);
     /**
      * Switches the underlying algorithm of `cc` to that of `cc_switch`, returning a boolean whether the operation was successful.
      */
@@ -491,7 +525,7 @@ struct st_quicly_cc_type_t {
     /**
      * [optional] Called when a packet previously detected as lost is later acknowledged.
      */
-    void (*cc_on_late_ack)(quicly_cc_t *cc, uint64_t pn, int64_t now);
+    void (*cc_on_late_ack)(quicly_cc_t *cc, uint64_t pn, double now);
     /**
      * [optional] called by quicly to enter jumpstart.
      */
@@ -499,19 +533,28 @@ struct st_quicly_cc_type_t {
     /**
      * [optional] updates whether the sender is CC-limited
      */
-    void (*cc_update_cc_limited)(quicly_cc_t *cc, int cc_limited, int64_t now);
+    void (*cc_update_cc_limited)(quicly_cc_t *cc, int cc_limited, double now);
+    /**
+     * [optional] Called when the controller is released, to free any state it allocated.
+     */
+    void (*cc_dispose)(quicly_cc_t *cc);
+    /**
+     * If set, the pacer is enabled regardless of quicly_context_t::egress[].pacing. quicly_set_cc
+     * does not allocate one, so such a controller must refuse to be switched into.
+     */
+    uint8_t requires_pacing : 1;
 };
 
 /**
  * The type objects for each CC. These can be used for testing the type of each `quicly_cc_t`.
  */
 extern quicly_cc_type_t quicly_cc_type_reno, quicly_cc_type_cubic, quicly_cc_type_cubic_legacy, quicly_cc_type_pico,
-    quicly_cc_type_cuback;
+    quicly_cc_type_cuback, quicly_cc_type_bbr;
 /**
  * The factory methods for each CC.
  */
 extern struct st_quicly_init_cc_t quicly_cc_reno_init, quicly_cc_cubic_init, quicly_cc_cubic_legacy_init, quicly_cc_pico_init,
-    quicly_cc_cuback_init;
+    quicly_cc_cuback_init, quicly_cc_bbr_init;
 
 /**
  * A null-terminated list of all CC types.
@@ -539,7 +582,7 @@ static void quicly_cc_jumpstart_on_first_loss(quicly_cc_t *cc, uint64_t lost_pn,
 /**
  * Initializes the heuristics needed to determine if slow start needs to be acclerated (i.e., 3x).
  */
-static void quicly_cc_init_rapid_start(struct st_quicly_cc_rapid_start_t *rs, int64_t now);
+static void quicly_cc_init_rapid_start(struct st_quicly_cc_rapid_start_t *rs, double now);
 /**
  * If Rapid Start is currently affecting congestion control.
  */
@@ -660,7 +703,7 @@ inline void quicly_cc_jumpstart_on_first_loss(quicly_cc_t *cc, uint64_t lost_pn,
     }
 }
 
-inline void quicly_cc_init_rapid_start(struct st_quicly_cc_rapid_start_t *rs, int64_t now)
+inline void quicly_cc_init_rapid_start(struct st_quicly_cc_rapid_start_t *rs, double now)
 {
     (void)now;
     rs->state = QUICLY_CC_RAPID_START_STATE_PROBING;

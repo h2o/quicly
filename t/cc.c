@@ -41,7 +41,7 @@ static void test_pico_undo_loss(void)
     quicly_cc_pico_init.cb(&quicly_cc_pico_init, &cc, TEST_CC_CONF(initcwnd / mtu, 0, 0, 0), mtu, 0);
     uint32_t bytes_per_mtu_increase = cc.state.pico.bytes_per_mtu_increase;
 
-    cc.type->cc_on_lost(&cc, &loss, mtu, 10, 20, 1000, mtu);
+    cc.type->cc_on_lost(&cc, &loss, mtu, 10, 20, 1000, mtu, NULL);
     ok(cc.recovery_end == 20);
     ok(cc.num_loss_episodes == 1);
     ok(cc.state.pico.undo.num_packets_lost == 1);
@@ -71,9 +71,9 @@ static void test_pico_undo_multiple_losses(void)
 
     quicly_cc_pico_init.cb(&quicly_cc_pico_init, &cc, TEST_CC_CONF(initcwnd / mtu, 0, 0, 0), mtu, 0);
 
-    cc.type->cc_on_lost(&cc, &loss, mtu, 10, 20, 1000, mtu);
+    cc.type->cc_on_lost(&cc, &loss, mtu, 10, 20, 1000, mtu, NULL);
     uint32_t reduced_cwnd = cc.cwnd;
-    cc.type->cc_on_lost(&cc, &loss, mtu, 11, 20, 1001, mtu);
+    cc.type->cc_on_lost(&cc, &loss, mtu, 11, 20, 1001, mtu, NULL);
     ok(cc.state.pico.undo.num_packets_lost == 2);
 
     cc.type->cc_on_late_ack(&cc, 9, 1099);
@@ -105,7 +105,7 @@ static void test_pico_undo_rapid_start_loss(void)
     quicly_cc_pico_init.cb(&quicly_cc_pico_init, &cc, TEST_CC_CONF(initcwnd / mtu, 0, 0, 1), mtu, 900);
     ok(quicly_cc_rapid_start_is_active(&cc.rapid_start));
 
-    cc.type->cc_on_lost(&cc, &loss, mtu, 10, 20, 1000, mtu);
+    cc.type->cc_on_lost(&cc, &loss, mtu, 10, 20, 1000, mtu, NULL);
     ok(cc.rapid_start.state == QUICLY_CC_RAPID_START_STATE_RECOVERY);
 
     cc.type->cc_on_late_ack(&cc, 10, 1100);
@@ -114,7 +114,7 @@ static void test_pico_undo_rapid_start_loss(void)
     ok(cc.cwnd == initcwnd);
     ok(cc.ssthresh == UINT32_MAX);
 
-    cc.type->cc_on_lost(&cc, &loss, mtu, 20, 30, 1200, mtu);
+    cc.type->cc_on_lost(&cc, &loss, mtu, 20, 30, 1200, mtu, NULL);
     ok(cc.cwnd == initcwnd / 2);
     ok(cc.ssthresh == cc.cwnd);
 }
@@ -130,7 +130,7 @@ static void test_pico_undo_jumpstart_loss(void)
     ok(quicly_cc_in_jumpstart(&cc));
     ok(cc.cwnd == jumpcwnd);
 
-    cc.type->cc_on_lost(&cc, &loss, mtu, 10, 20, 1000, mtu);
+    cc.type->cc_on_lost(&cc, &loss, mtu, 10, 20, 1000, mtu, NULL);
     ok(cc.state.pico.undo.cwnd == jumpcwnd / 2);
     ok(cc.cwnd < jumpcwnd);
     ok(!quicly_cc_in_jumpstart(&cc));
@@ -140,7 +140,7 @@ static void test_pico_undo_jumpstart_loss(void)
     ok(cc.cwnd == jumpcwnd / 2);
     ok(cc.ssthresh == UINT32_MAX);
 
-    cc.type->cc_on_acked(&cc, &loss, mtu, 11, 18 * mtu, 1, 20, 1200, mtu, NULL);
+    cc.type->cc_on_acked(&cc, &loss, mtu, 11, 18 * mtu, 1, 20, 1200, mtu, NULL, NULL);
     ok(cc.cwnd != 18 * mtu);
     ok(cc.cwnd_exiting_jumpstart == 0);
     ok(!quicly_cc_in_jumpstart(&cc));
@@ -183,13 +183,13 @@ static void test_pico_ecn(void)
     quicly_cc_pico_init.cb(&quicly_cc_pico_init, &cc, TEST_CC_CONF(initcwnd / mtu, 0, 0, 0), mtu, 0);
 
     /* exit slow start by observing a packet loss */
-    cc.type->cc_on_lost(&cc, &loss, mtu, 10, 20, 1000, mtu);
+    cc.type->cc_on_lost(&cc, &loss, mtu, 10, 20, 1000, mtu, NULL);
     ok(cc.cwnd == initcwnd / 2);
     ok(cc.num_ecn_loss_episodes == 0);
     uint32_t cwnd_in_ca = cc.cwnd;
 
     /* a CE mark (i.e., zero-byte congestion report) reduces CWND by QUICLY_BETA_ECN rather than by QUICLY_BETA_LOSS */
-    cc.type->cc_on_lost(&cc, &loss, 0, 20, 30, 1100, mtu);
+    cc.type->cc_on_lost(&cc, &loss, 0, 20, 30, 1100, mtu, NULL);
     ok(cc.num_loss_episodes == 2);
     ok(cc.num_ecn_loss_episodes == 1);
     ok(cwnd_is(cc.cwnd, cwnd_in_ca * QUICLY_BETA_ECN));
@@ -200,7 +200,7 @@ static void test_pico_ecn(void)
 
     /* a packet loss reduces CWND by QUICLY_BETA_LOSS */
     uint32_t cwnd_before_loss = cc.cwnd;
-    cc.type->cc_on_lost(&cc, &loss, mtu, 30, 40, 1200, mtu);
+    cc.type->cc_on_lost(&cc, &loss, mtu, 30, 40, 1200, mtu, NULL);
     ok(cc.num_ecn_loss_episodes == 1);
     ok(cwnd_is(cc.cwnd, cwnd_before_loss * QUICLY_BETA_LOSS));
 }
@@ -214,20 +214,20 @@ static void test_pico_ecn_rapid_start(void)
     quicly_cc_pico_init.cb(&quicly_cc_pico_init, &cc, TEST_CC_CONF(initcwnd / mtu, 0, 0, 1), mtu, 900);
 
     /* upon a CE mark, the silence factor derived from QUICLY_BETA_ECN (i.e., 0.95x) is applied */
-    cc.type->cc_on_lost(&cc, &loss, 0, 10, 20, 1000, mtu);
+    cc.type->cc_on_lost(&cc, &loss, 0, 10, 20, 1000, mtu, NULL);
     ok(cc.rapid_start.state == QUICLY_CC_RAPID_START_STATE_RECOVERY);
     ok(cc.rapid_start.by_ecn);
     ok(cwnd_is(cc.cwnd, initcwnd * QUICLY_RAPID_START_LOSS_FACTOR(QUICLY_BETA_ECN)));
     uint32_t cwnd_entering_recovery = cc.cwnd;
 
     /* during the recovery period, CWND is reduced by ack_factor (0.1x) per byte newly acked */
-    cc.type->cc_on_acked(&cc, &loss, 4 * mtu, 15, 8 * mtu, 1, 20, 1100, mtu, NULL);
+    cc.type->cc_on_acked(&cc, &loss, 4 * mtu, 15, 8 * mtu, 1, 20, 1100, mtu, NULL, NULL);
     ok(cwnd_is(cc.cwnd, cwnd_entering_recovery - QUICLY_RAPID_START_ACK_FACTOR(QUICLY_BETA_ECN) * (4 * mtu)));
     uint32_t cwnd_after_ack = cc.cwnd;
 
     /* a packet loss detected within the same recovery period is accounted using loss_factor (0.95x), the factor being retained
      * from when the recovery period was entered, even though the episode is no longer counted as an ECN-only one */
-    cc.type->cc_on_lost(&cc, &loss, mtu, 16, 20, 1100, mtu);
+    cc.type->cc_on_lost(&cc, &loss, mtu, 16, 20, 1100, mtu, NULL);
     ok(cc.num_loss_episodes == 1);
     ok(cc.num_ecn_loss_episodes == 0);
     ok(cwnd_is(cc.cwnd, cwnd_after_ack - QUICLY_RAPID_START_LOSS_FACTOR(QUICLY_BETA_ECN) * mtu));
@@ -241,20 +241,20 @@ static void test_cubic_fast_convergence(void)
 
     quicly_cc_cubic_init.cb(&quicly_cc_cubic_init, &cc, TEST_CC_CONF(initcwnd / mtu, 0, 0, 0), mtu, 0);
 
-    cc.type->cc_on_lost(&cc, &loss, mtu, 10, 20, 1000, mtu);
+    cc.type->cc_on_lost(&cc, &loss, mtu, 10, 20, 1000, mtu, NULL);
     ok(!cc.state.pico.cubic.fast_convergence);
     ok(cc.state.pico.cubic.cwnd_prior == 50 * mtu);
     ok(cc.state.pico.cubic.w_est == 0);
 
     cc.cwnd = 45 * mtu;
-    cc.type->cc_on_lost(&cc, &loss, mtu, 20, 30, 1100, mtu);
+    cc.type->cc_on_lost(&cc, &loss, mtu, 20, 30, 1100, mtu, NULL);
     ok(cc.state.pico.cubic.fast_convergence);
     ok((cc.state.pico.cubic.cwnd_prior + cc.ssthresh) / 2 == 45 * mtu * 85 / 100);
     ok(cc.state.pico.cubic.w_est == 0);
 
     /* The effective W_max is 38.25 MTUs, so a 40-MTU congestion window does not trigger fast convergence again. */
     cc.cwnd = 40 * mtu;
-    cc.type->cc_on_lost(&cc, &loss, mtu, 30, 40, 1200, mtu);
+    cc.type->cc_on_lost(&cc, &loss, mtu, 30, 40, 1200, mtu, NULL);
     ok(!cc.state.pico.cubic.fast_convergence);
     ok(cc.state.pico.cubic.cwnd_prior == 40 * mtu);
     ok(cc.state.pico.cubic.w_est == 0);
@@ -272,7 +272,7 @@ static void test_cubic_target_bounds(void)
     cc.state.pico.cubic.cwnd_prior = cc.cwnd;
     cc.state.pico.cubic.epoch_start = 1;
 
-    cc.type->cc_on_acked(&cc, &loss, 2 * mtu, 1, cc.cwnd, 1, 2, 1000000, mtu, NULL);
+    cc.type->cc_on_acked(&cc, &loss, 2 * mtu, 1, cc.cwnd, 1, 2, 1000000, mtu, NULL, NULL);
     ok(cc.cwnd == initcwnd + mtu);
 
     quicly_cc_cubic_init.cb(&quicly_cc_cubic_init, &cc, TEST_CC_CONF(initcwnd / mtu, 0, 0, 0), mtu, 0);
@@ -281,7 +281,7 @@ static void test_cubic_target_bounds(void)
     cc.state.pico.cubic.w_est = cc.state.pico.cubic.cwnd_prior - 1;
     cc.state.pico.cubic.epoch_start = 1;
     cc.state.pico.cubic.k = 0;
-    cc.type->cc_on_acked(&cc, &loss, 1, 1, cc.cwnd, 0, 2, 1, mtu, NULL);
+    cc.type->cc_on_acked(&cc, &loss, 1, 1, cc.cwnd, 0, 2, 1, mtu, NULL, NULL);
     ok(cc.cwnd == initcwnd);
 }
 
@@ -320,7 +320,7 @@ static void test_cubic_mtu_normalization(void)
     cc.state.pico.cubic.cwnd_prior = cc.cwnd;
     cc.state.pico.cubic.epoch_start = 1000;
     cc.state.pico.cubic.k = 0;
-    cc.type->cc_on_acked(&cc, &loss, initcwnd, 1, initcwnd, 0, 2, 2000, mtu, NULL);
+    cc.type->cc_on_acked(&cc, &loss, initcwnd, 1, initcwnd, 0, 2, 2000, mtu, NULL, NULL);
     ok(cwnd_is(cc.cwnd, initcwnd + QUICLY_CUBIC_C * QUICLY_CC_REFERENCE_MTU));
 
     /* In the Reno-friendly region, growth uses the reference MTU but CWND is still exposed in actual-MTU steps. Five windows of
@@ -333,7 +333,7 @@ static void test_cubic_mtu_normalization(void)
     cc.state.pico.cubic.k = 100;
     for (size_t i = 0; i != 5; ++i) {
         uint32_t cwnd = cc.cwnd;
-        cc.type->cc_on_acked(&cc, &loss, cwnd, i + 1, cwnd, 1, i + 2, 1000, mtu, NULL);
+        cc.type->cc_on_acked(&cc, &loss, cwnd, i + 1, cwnd, 1, i + 2, 1000, mtu, NULL, NULL);
     }
     ok(cc.cwnd == initcwnd + 6 * mtu);
 }
@@ -359,7 +359,7 @@ static void test_cubic_cc_limited(void)
     ok(isnan(cc.state.pico.cubic.k));
     ok(cc.state.pico.cubic.epoch_start == 0);
     ok(cc.state.pico.cubic.w_est == initcwnd);
-    cc.type->cc_on_acked(&cc, &loss, mtu, 1, mtu, 1, 2, 2100, mtu, NULL);
+    cc.type->cc_on_acked(&cc, &loss, mtu, 1, mtu, 1, 2, 2100, mtu, NULL, NULL);
     ok(cc.cwnd == initcwnd);
     ok(cc.state.pico.cubic.epoch_start == 0);
     ok(cc.state.pico.cubic.w_est > initcwnd);
@@ -368,7 +368,7 @@ static void test_cubic_cc_limited(void)
     double w_est_before = cc.state.pico.cubic.w_est;
     cc.type->cc_update_cc_limited(&cc, 1, 3000);
     ok(cc.state.pico.cubic.cc_limited);
-    cc.type->cc_on_acked(&cc, &loss, mtu, 2, mtu, 0, 3, 3100, mtu, NULL);
+    cc.type->cc_on_acked(&cc, &loss, mtu, 2, mtu, 0, 3, 3100, mtu, NULL, NULL);
     ok(cc.cwnd > initcwnd);
     ok(cc.state.pico.cubic.epoch_start == 3000);
     ok(!isnan(cc.state.pico.cubic.k));
@@ -380,7 +380,7 @@ static void test_cubic_cc_limited(void)
     /* The next locally CC-limited ACK advances both clocks. */
     uint32_t cwnd_before = cc.cwnd;
     w_est_before = cc.state.pico.cubic.w_est;
-    cc.type->cc_on_acked(&cc, &loss, mtu, 3, mtu, 1, 4, 3100, mtu, NULL);
+    cc.type->cc_on_acked(&cc, &loss, mtu, 3, mtu, 1, 4, 3100, mtu, NULL, NULL);
     ok(cc.cwnd > cwnd_before);
     ok(cc.state.pico.cubic.w_est > w_est_before);
 }
@@ -393,20 +393,20 @@ static void test_cubic_recovery_epoch(void)
 
     /* RFC 9438 starts the epoch when congestion avoidance begins, not when congestion is detected. */
     quicly_cc_cubic_init.cb(&quicly_cc_cubic_init, &cc, TEST_CC_CONF(initcwnd / mtu, 0, 0, 0), mtu, 0);
-    cc.type->cc_on_lost(&cc, &loss, mtu, 10, 20, 1000, mtu);
+    cc.type->cc_on_lost(&cc, &loss, mtu, 10, 20, 1000, mtu, NULL);
     ok(cc.state.pico.cubic.w_est == 0);
     ok(cc.state.pico.cubic.epoch_start == 0);
-    cc.type->cc_on_acked(&cc, &loss, 0, 19, 0, 1, 20, 1100, mtu, NULL);
+    cc.type->cc_on_acked(&cc, &loss, 0, 19, 0, 1, 20, 1100, mtu, NULL, NULL);
     ok(cc.state.pico.cubic.epoch_start == 0);
-    cc.type->cc_on_acked(&cc, &loss, 0, 20, 0, 1, 21, 1200, mtu, NULL);
+    cc.type->cc_on_acked(&cc, &loss, 0, 20, 0, 1, 21, 1200, mtu, NULL, NULL);
     ok(cc.state.pico.cubic.w_est == cc.cwnd);
     ok(cc.state.pico.cubic.epoch_start == 1200);
 
     /* If recovery exits while app-limited, initialize W_est but defer the wall-clock epoch until sending resumes. */
     quicly_cc_cubic_init.cb(&quicly_cc_cubic_init, &cc, TEST_CC_CONF(initcwnd / mtu, 0, 0, 0), mtu, 0);
-    cc.type->cc_on_lost(&cc, &loss, mtu, 10, 20, 1000, mtu);
+    cc.type->cc_on_lost(&cc, &loss, mtu, 10, 20, 1000, mtu, NULL);
     cc.type->cc_update_cc_limited(&cc, 0, 1050);
-    cc.type->cc_on_acked(&cc, &loss, 0, 20, 0, 0, 21, 1200, mtu, NULL);
+    cc.type->cc_on_acked(&cc, &loss, 0, 20, 0, 0, 21, 1200, mtu, NULL, NULL);
     ok(cc.state.pico.cubic.w_est == cc.cwnd);
     ok(cc.state.pico.cubic.epoch_start == 0);
     cc.type->cc_update_cc_limited(&cc, 1, 1300);
@@ -420,21 +420,21 @@ static void test_cubic_rapid_start_epoch(void)
     uint32_t mtu = 1200, initcwnd = 10 * mtu;
 
     quicly_cc_cubic_init.cb(&quicly_cc_cubic_init, &cc, TEST_CC_CONF(initcwnd / mtu, 0, 0, 1), mtu, 900);
-    cc.type->cc_on_lost(&cc, &loss, mtu, 10, 20, 1000, mtu);
+    cc.type->cc_on_lost(&cc, &loss, mtu, 10, 20, 1000, mtu, NULL);
     ok(cc.state.pico.cubic.cwnd_prior != 0);
     ok(!cc.state.pico.cubic.fast_convergence);
     ok(cc.state.pico.cubic.w_est == 0);
     ok(cc.state.pico.cubic.epoch_start == 0);
     ok(isnan(cc.state.pico.cubic.k));
 
-    cc.type->cc_on_acked(&cc, &loss, 4 * mtu, 15, 8 * mtu, 1, 20, 1100, mtu, NULL);
+    cc.type->cc_on_acked(&cc, &loss, 4 * mtu, 15, 8 * mtu, 1, 20, 1100, mtu, NULL, NULL);
     uint32_t cwnd_prior_during_recovery = cc.state.pico.cubic.cwnd_prior;
     ok(cc.state.pico.cubic.w_est == 0);
     ok(cc.state.pico.cubic.epoch_start == 0);
     ok(isnan(cc.state.pico.cubic.k));
 
     /* Further reduction during recovery does not initialize or restart the epoch. */
-    cc.type->cc_on_lost(&cc, &loss, mtu, 16, 20, 1150, mtu);
+    cc.type->cc_on_lost(&cc, &loss, mtu, 16, 20, 1150, mtu, NULL);
     ok(cc.state.pico.cubic.w_est == 0);
     ok(cc.state.pico.cubic.epoch_start == 0);
     ok(isnan(cc.state.pico.cubic.k));
@@ -442,7 +442,7 @@ static void test_cubic_rapid_start_epoch(void)
 
     /* The first ACK beyond recovery initializes the increase function and starts the epoch from Rapid Start's progressively
      * reduced CWND, using twice the BDP estimate as W_max. */
-    cc.type->cc_on_acked(&cc, &loss, 0, 20, 0, 1, 21, 1200, mtu, NULL);
+    cc.type->cc_on_acked(&cc, &loss, 0, 20, 0, 1, 21, 1200, mtu, NULL, NULL);
     ok(cc.state.pico.cubic.cwnd_prior == (uint32_t)(2. * cwnd_epoch / QUICLY_BETA_LOSS));
     ok(cc.state.pico.cubic.cwnd_prior != cwnd_prior_during_recovery);
     ok(!cc.state.pico.cubic.fast_convergence);
@@ -454,7 +454,7 @@ static void test_cubic_rapid_start_epoch(void)
     /* Losses from the completed recovery no longer revise CWND or the initialized Cubic epoch. */
     uint32_t cwnd_after_recovery = cc.cwnd, ssthresh_after_recovery = cc.ssthresh;
     struct st_quicly_cc_cubic_t cubic_after_recovery = cc.state.pico.cubic;
-    cc.type->cc_on_lost(&cc, &loss, mtu, 19, 21, 1250, mtu);
+    cc.type->cc_on_lost(&cc, &loss, mtu, 19, 21, 1250, mtu, NULL);
     ok(cc.cwnd == cwnd_after_recovery);
     ok(cc.ssthresh == ssthresh_after_recovery);
     ok(memcmp(&cc.state.pico.cubic, &cubic_after_recovery, sizeof(cubic_after_recovery)) == 0);
@@ -469,13 +469,13 @@ static void test_cubic_abe(void)
     quicly_cc_cubic_init.cb(&quicly_cc_cubic_init, &cc, TEST_CC_CONF(initcwnd / mtu, 0, 0, 0), mtu, 0);
 
     /* Establish a 50-MTU W_max when leaving ordinary slow start. */
-    cc.type->cc_on_lost(&cc, &loss, mtu, 10, 20, 1000, mtu);
+    cc.type->cc_on_lost(&cc, &loss, mtu, 10, 20, 1000, mtu, NULL);
     ok(!cc.state.pico.cubic.fast_convergence);
     ok(cc.state.pico.cubic.cwnd_prior == 50 * mtu);
 
     /* An ECN event below W_max reduces by 0.85 and applies FC using (1 + 0.85) / 2, i.e. 0.925. */
     cc.cwnd = 45 * mtu;
-    cc.type->cc_on_lost(&cc, &loss, 0, 20, 30, 1100, mtu);
+    cc.type->cc_on_lost(&cc, &loss, 0, 20, 30, 1100, mtu, NULL);
     ok(cc.state.pico.cubic.by_ecn);
     ok(cc.cwnd == (uint32_t)(45 * mtu * QUICLY_BETA_ECN));
     ok(cc.state.pico.cubic.fast_convergence);
@@ -486,7 +486,7 @@ static void test_cubic_abe(void)
     uint32_t cwnd_epoch = cc.cwnd;
     double expected_w_est =
         cwnd_epoch + (1 + 0.8) * (1 - QUICLY_BETA_ECN) / ((1 - 0.8) * (1 + QUICLY_BETA_ECN)) * mtu / cwnd_epoch * mtu;
-    cc.type->cc_on_acked(&cc, &loss, mtu, 30, mtu, 1, 31, 1200, mtu, NULL);
+    cc.type->cc_on_acked(&cc, &loss, mtu, 30, mtu, 1, 31, 1200, mtu, NULL, NULL);
     ok(cc.state.pico.cubic.k > 0);
     ok((uint32_t)cc.state.pico.cubic.w_est == (uint32_t)expected_w_est);
 }
@@ -498,7 +498,7 @@ static void test_cubic_undo_loss(void)
     uint32_t mtu = 1200, initcwnd = 10 * mtu;
 
     quicly_cc_cubic_init.cb(&quicly_cc_cubic_init, &cc, TEST_CC_CONF(initcwnd / mtu, 0, 0, 0), mtu, 0);
-    cc.type->cc_on_lost(&cc, &loss, mtu, 10, 20, 1000, mtu);
+    cc.type->cc_on_lost(&cc, &loss, mtu, 10, 20, 1000, mtu, NULL);
     ok(cc.state.pico.cubic.cwnd_prior != 0);
 
     cc.type->cc_on_late_ack(&cc, 10, 1100);
@@ -525,18 +525,18 @@ static void test_pico_ack_countdown(void)
     uint32_t mtu = 1200, initcwnd = 10 * mtu;
 
     quicly_cc_pico_init.cb(&quicly_cc_pico_init, &cc, TEST_CC_CONF(initcwnd / mtu, 0, 0, 0), mtu, 0);
-    cc.type->cc_on_acked(&cc, &loss, mtu - 1, 1, mtu - 1, 1, 2, 100, mtu, NULL);
+    cc.type->cc_on_acked(&cc, &loss, mtu - 1, 1, mtu - 1, 1, 2, 100, mtu, NULL, NULL);
     ok(cc.cwnd == initcwnd);
     ok(cc.state.pico.bytes_to_mtu_increase == 1);
 
-    cc.type->cc_on_acked(&cc, &loss, 1, 2, 1, 1, 3, 100, mtu, NULL);
+    cc.type->cc_on_acked(&cc, &loss, 1, 2, 1, 1, 3, 100, mtu, NULL, NULL);
     ok(cc.cwnd == initcwnd + mtu);
     ok(cc.state.pico.bytes_to_mtu_increase == mtu);
 
     /* The interval switches to Pico's congestion-avoidance rate when an increase reaches ssthresh. */
     quicly_cc_pico_init.cb(&quicly_cc_pico_init, &cc, TEST_CC_CONF(initcwnd / mtu, 0, 0, 0), mtu, 0);
     cc.ssthresh = initcwnd + mtu;
-    cc.type->cc_on_acked(&cc, &loss, mtu, 1, mtu, 1, 2, 100, mtu, NULL);
+    cc.type->cc_on_acked(&cc, &loss, mtu, 1, mtu, 1, 2, 100, mtu, NULL, NULL);
     ok(cc.cwnd == cc.ssthresh);
     ok(cc.state.pico.bytes_to_mtu_increase == initcwnd * QUICLY_BETA_LOSS);
 }
@@ -549,13 +549,13 @@ static void test_pico_switch_resets_ack_credit(void)
 
     quicly_cc_reno_init.cb(&quicly_cc_reno_init, &cc, TEST_CC_CONF(initcwnd / mtu, 0, 0, 0), mtu, 0);
     cc.ssthresh = cc.cwnd;
-    cc.type->cc_on_acked(&cc, &loss, initcwnd - 1, 1, initcwnd - 1, 1, 2, 100, mtu, NULL);
+    cc.type->cc_on_acked(&cc, &loss, initcwnd - 1, 1, initcwnd - 1, 1, 2, 100, mtu, NULL, NULL);
     ok(cc.cwnd == initcwnd);
     ok(cc.state.pico.bytes_to_mtu_increase == 1);
 
     ok(quicly_cc_type_pico.cc_switch(&cc));
     ok(cc.state.pico.bytes_to_mtu_increase == 0);
-    cc.type->cc_on_acked(&cc, &loss, 1, 2, 1, 1, 3, 100, mtu, NULL);
+    cc.type->cc_on_acked(&cc, &loss, 1, 2, 1, 1, 3, 100, mtu, NULL, NULL);
     ok(cc.cwnd == initcwnd);
     ok(cc.state.pico.bytes_to_mtu_increase == initcwnd * QUICLY_BETA_LOSS - 1);
 
@@ -572,43 +572,43 @@ static void test_reno(void)
     /* Reno grows by one MTU for each current-CWND bytes acknowledged. */
     quicly_cc_reno_init.cb(&quicly_cc_reno_init, &cc, TEST_CC_CONF(initcwnd / mtu, 0, 0, 0), mtu, 0);
     cc.ssthresh = cc.cwnd;
-    cc.type->cc_on_acked(&cc, &loss, initcwnd - 1, 1, initcwnd - 1, 1, 2, 100, mtu, NULL);
+    cc.type->cc_on_acked(&cc, &loss, initcwnd - 1, 1, initcwnd - 1, 1, 2, 100, mtu, NULL, NULL);
     ok(cc.cwnd == initcwnd);
     ok(cc.state.pico.bytes_to_mtu_increase == 1);
-    cc.type->cc_on_acked(&cc, &loss, 1, 2, 1, 1, 3, 100, mtu, NULL);
+    cc.type->cc_on_acked(&cc, &loss, 1, 2, 1, 1, 3, 100, mtu, NULL, NULL);
     ok(cc.cwnd == initcwnd + mtu);
 
     /* Packet-size normalization shortens the ACK deficit so that actual-MTU CWND steps amortize to the reference MTU per RTT. */
     quicly_cc_reno_init.cb(&quicly_cc_reno_init, &cc, TEST_CC_CONF(initcwnd / mtu, 1, 0, 0), mtu, 0);
     cc.ssthresh = cc.cwnd;
     uint32_t normalized_deficit = (uint64_t)initcwnd * mtu / QUICLY_CC_REFERENCE_MTU;
-    cc.type->cc_on_acked(&cc, &loss, normalized_deficit - 1, 1, normalized_deficit - 1, 1, 2, 100, mtu, NULL);
+    cc.type->cc_on_acked(&cc, &loss, normalized_deficit - 1, 1, normalized_deficit - 1, 1, 2, 100, mtu, NULL, NULL);
     ok(cc.cwnd == initcwnd);
     ok(cc.state.pico.bytes_to_mtu_increase == 1);
-    cc.type->cc_on_acked(&cc, &loss, 1, 2, 1, 1, 3, 100, mtu, NULL);
+    cc.type->cc_on_acked(&cc, &loss, 1, 2, 1, 1, 3, 100, mtu, NULL, NULL);
     ok(cc.cwnd == initcwnd + mtu);
 
     /* Normalization does not alter slow start. */
     quicly_cc_reno_init.cb(&quicly_cc_reno_init, &cc, TEST_CC_CONF(initcwnd / mtu, 1, 0, 0), mtu, 0);
-    cc.type->cc_on_acked(&cc, &loss, mtu, 1, mtu, 1, 2, 100, mtu, NULL);
+    cc.type->cc_on_acked(&cc, &loss, mtu, 1, mtu, 1, 2, 100, mtu, NULL, NULL);
     ok(cc.cwnd == initcwnd + mtu);
 
     /* Startup uses the shared 0.5 reduction; subsequent loss uses the policy beta. */
     quicly_cc_reno_init.cb(&quicly_cc_reno_init, &cc, TEST_CC_CONF(initcwnd / mtu, 0, 0, 0), mtu, 0);
-    cc.type->cc_on_lost(&cc, &loss, mtu, 10, 20, 1000, mtu);
+    cc.type->cc_on_lost(&cc, &loss, mtu, 10, 20, 1000, mtu, NULL);
     ok(cc.cwnd == initcwnd / 2);
     cc.cwnd = 40 * mtu;
-    cc.type->cc_on_lost(&cc, &loss, mtu, 20, 30, 1100, mtu);
+    cc.type->cc_on_lost(&cc, &loss, mtu, 20, 30, 1100, mtu, NULL);
     ok(cwnd_is(cc.cwnd, 40 * mtu * QUICLY_BETA_RENO));
     ok(cc.state.pico.bytes_to_mtu_increase == 0);
-    cc.type->cc_on_acked(&cc, &loss, mtu, 30, mtu, 1, 31, 1200, mtu, NULL);
+    cc.type->cc_on_acked(&cc, &loss, mtu, 30, mtu, 1, 31, 1200, mtu, NULL, NULL);
     ok(cc.state.pico.bytes_to_mtu_increase == cc.cwnd - mtu);
 
     /* Reno uses the same beta for ECN and packet loss. */
     quicly_cc_reno_init.cb(&quicly_cc_reno_init, &cc, TEST_CC_CONF(initcwnd / mtu, 0, 0, 0), mtu, 0);
-    cc.type->cc_on_lost(&cc, &loss, mtu, 10, 20, 1000, mtu);
+    cc.type->cc_on_lost(&cc, &loss, mtu, 10, 20, 1000, mtu, NULL);
     cc.cwnd = 40 * mtu;
-    cc.type->cc_on_lost(&cc, &loss, 0, 20, 30, 1100, mtu);
+    cc.type->cc_on_lost(&cc, &loss, 0, 20, 30, 1100, mtu, NULL);
     ok(cwnd_is(cc.cwnd, 40 * mtu * QUICLY_BETA_RENO));
 }
 
@@ -703,13 +703,13 @@ static void test_cuback_ack_countdown(void)
     cc.state.pico.bytes_to_mtu_increase = 0;
 
     /* Above W_max, alpha is one, so moving from 2 to 3 MTUs requires 2 MTUs newly acknowledged after recovery. */
-    cc.type->cc_on_acked(&cc, &loss, 1, 1, 1, 1, 2, 100, mtu, NULL);
+    cc.type->cc_on_acked(&cc, &loss, 1, 1, 1, 1, 2, 100, mtu, NULL, NULL);
     ok(cc.cwnd == w_max);
     ok(cc.state.pico.bytes_to_mtu_increase == 2 * mtu - 1);
-    cc.type->cc_on_acked(&cc, &loss, 2 * mtu - 2, 2, 2 * mtu - 2, 1, 3, 100, mtu, NULL);
+    cc.type->cc_on_acked(&cc, &loss, 2 * mtu - 2, 2, 2 * mtu - 2, 1, 3, 100, mtu, NULL, NULL);
     ok(cc.cwnd == w_max);
     ok(cc.state.pico.bytes_to_mtu_increase == 1);
-    cc.type->cc_on_acked(&cc, &loss, 1, 3, 1, 1, 4, 100, mtu, NULL);
+    cc.type->cc_on_acked(&cc, &loss, 1, 3, 1, 1, 4, 100, mtu, NULL, NULL);
     ok(cc.cwnd == w_max + mtu);
     ok(cc.state.pico.bytes_to_mtu_increase == 3 * mtu);
 
@@ -718,7 +718,7 @@ static void test_cuback_ack_countdown(void)
     cc.ssthresh = cc.cwnd;
     cc.state.pico.cuback.cwnd_prior = w_max;
     cc.state.pico.cuback.bandwidth = w_max * 1000. / loss.rtt.smoothed;
-    cc.type->cc_on_acked(&cc, &loss, 1, 1, 1, 1, 2, 100, mtu, NULL);
+    cc.type->cc_on_acked(&cc, &loss, 1, 1, 1, 1, 2, 100, mtu, NULL, NULL);
     uint32_t normalized_deficit = (uint64_t)w_max * mtu / QUICLY_CC_REFERENCE_MTU;
     ok(cc.cwnd == w_max);
     ok(cc.state.pico.bytes_to_mtu_increase == normalized_deficit - 1);
@@ -732,19 +732,19 @@ static void test_cuback_deferred_bdp_estimate(void)
 
     /* An ordinary first loss retains the estimated BDP as W_max, matching HEAD's special 0.5 startup reduction. */
     quicly_cc_cuback_init.cb(&quicly_cc_cuback_init, &cc, TEST_CC_CONF(initcwnd / mtu, 0, 0, 0), mtu, 0);
-    cc.type->cc_on_lost(&cc, &loss, mtu, 10, 20, 1000, mtu);
+    cc.type->cc_on_lost(&cc, &loss, mtu, 10, 20, 1000, mtu, NULL);
     ok(cc.state.pico.cuback.cwnd_prior == initcwnd / 2);
 
     /* Rapid Start continues adjusting CWND throughout recovery, so W_max is derived from the final CWND afterward, using twice
      * the BDP estimate. */
     quicly_cc_cuback_init.cb(&quicly_cc_cuback_init, &cc, TEST_CC_CONF(initcwnd / mtu, 0, 0, 1), mtu, 900);
-    cc.type->cc_on_lost(&cc, &loss, mtu, 10, 20, 1000, mtu);
+    cc.type->cc_on_lost(&cc, &loss, mtu, 10, 20, 1000, mtu, NULL);
     ok(cc.state.pico.cuback.bandwidth > 0);
     ok(cc.state.pico.cuback.cwnd_prior == 0);
     ok(cc.state.pico.bytes_to_mtu_increase == 0);
 
     uint32_t cwnd_after_recovery = cc.cwnd;
-    cc.type->cc_on_acked(&cc, &loss, 1, 20, 1, 0, 21, 1100, mtu, NULL);
+    cc.type->cc_on_acked(&cc, &loss, 1, 20, 1, 0, 21, 1100, mtu, NULL, NULL);
     ok(cc.state.pico.cuback.cwnd_prior == (uint32_t)(2. * cwnd_after_recovery / QUICLY_BETA_LOSS));
     ok(cc.state.pico.bytes_to_mtu_increase == 0);
     ok(!quicly_cc_rapid_start_is_active(&cc.rapid_start));
@@ -753,12 +753,12 @@ static void test_cuback_deferred_bdp_estimate(void)
     cwnd_after_recovery = cc.cwnd;
     uint32_t ssthresh_after_recovery = cc.ssthresh;
     struct st_quicly_cc_cuback_t cuback_after_recovery = cc.state.pico.cuback;
-    cc.type->cc_on_lost(&cc, &loss, mtu, 19, 21, 1150, mtu);
+    cc.type->cc_on_lost(&cc, &loss, mtu, 19, 21, 1150, mtu, NULL);
     ok(cc.cwnd == cwnd_after_recovery);
     ok(cc.ssthresh == ssthresh_after_recovery);
     ok(memcmp(&cc.state.pico.cuback, &cuback_after_recovery, sizeof(cuback_after_recovery)) == 0);
 
-    cc.type->cc_on_acked(&cc, &loss, 1, 21, 1, 1, 22, 1200, mtu, NULL);
+    cc.type->cc_on_acked(&cc, &loss, 1, 21, 1, 1, 22, 1200, mtu, NULL, NULL);
     ok(cc.state.pico.bytes_to_mtu_increase != 0);
 }
 
@@ -773,12 +773,12 @@ static void test_zero_byte_ack_exits_rapid_start_recovery(void)
             quicly_cc_t cc;
             policies[i]->cb(policies[i], &cc, TEST_CC_CONF(initcwnd / mtu, 0, 0, 1), mtu, 900);
 
-            cc.type->cc_on_lost(&cc, &loss, mtu, 10, 20, 1000, mtu);
+            cc.type->cc_on_lost(&cc, &loss, mtu, 10, 20, 1000, mtu, NULL);
             ok(quicly_cc_rapid_start_is_in_first_recovery(&cc.rapid_start));
 
             /* A subsequent packet-loss or ECN episode can be detected from an ACK carrying no congestion-controlled bytes. The
              * loss callback finalizes Rapid Start before processing that episode. */
-            cc.type->cc_on_lost(&cc, &loss, second_by_ecn ? 0 : mtu, 20, 30, 1200, mtu);
+            cc.type->cc_on_lost(&cc, &loss, second_by_ecn ? 0 : mtu, 20, 30, 1200, mtu, NULL);
             ok(!quicly_cc_rapid_start_is_active(&cc.rapid_start));
             ok(cc.num_loss_episodes == 2);
             ok((policies[i] == &quicly_cc_cuback_init ? cc.state.pico.cuback.by_ecn : cc.state.pico.cubic.by_ecn) == second_by_ecn);
@@ -1249,18 +1249,18 @@ static void test_abba_gain_cap_policy(quicly_init_cc_t *init)
             quicly_cc_t cc;
             quicly_loss_t loss = {.rtt = {.latest = 8, .smoothed = 8, .minimum = 8}};
             init->cb(init, &cc, TEST_CC_CONF(120000 / mtu, 0, 1, 0), mtu, 0);
-            cc.type->cc_on_lost(&cc, &loss, mtu, 10, 20, 1000, mtu);
-            cc.type->cc_on_acked(&cc, &loss, 0, 20, 0, 1, 21, 1100, mtu, NULL);
+            cc.type->cc_on_lost(&cc, &loss, mtu, 10, 20, 1000, mtu, NULL);
+            cc.type->cc_on_acked(&cc, &loss, 0, 20, 0, 1, 21, 1100, mtu, NULL, NULL);
             /* A subsequent congestion event records the policy's prior window and loss/ECN beta. */
             cc.cwnd = prior;
-            cc.type->cc_on_lost(&cc, &loss, by_ecn ? 0 : mtu, 30, 40, 1200, mtu);
-            cc.type->cc_on_acked(&cc, &loss, 0, 40, 0, 1, 41, 1300, mtu, NULL);
+            cc.type->cc_on_lost(&cc, &loss, by_ecn ? 0 : mtu, 30, 40, 1200, mtu, NULL);
+            cc.type->cc_on_acked(&cc, &loss, 0, 40, 0, 1, 41, 1300, mtu, NULL, NULL);
             cc.cwnd = cwnd;
             cc.state.pico.abba.a = 1.f / 1024;
             cc.state.pico.abba.b = 0;
             double gain = cwnd < 100000 ? pow(beta, -2. / 3) - 1 : fmin(3. / 5 * (1 - 8192. / cwnd), 1. / 2);
             uint32_t expected = cwnd + acked * gain;
-            cc.type->cc_on_acked(&cc, &loss, acked, 41, acked, 1, 42, 1300, mtu, NULL);
+            cc.type->cc_on_acked(&cc, &loss, acked, 41, acked, 1, 42, 1300, mtu, NULL, NULL);
             ok(cc.cwnd == expected);
         }
     }
@@ -1340,23 +1340,23 @@ static void test_abba_lifecycle(quicly_init_cc_t *init)
     init->cb(init, &control, TEST_CC_CONF(initcwnd / mtu, 0, 0, 0), mtu, 0);
 
     /* Startup and its congestion response are identical to CUBIC; the high watermark keeps the actual pre-reduction window. */
-    cc.type->cc_on_acked(&cc, &loss, mtu, 9, mtu, 1, 10, 900, mtu, NULL);
-    control.type->cc_on_acked(&control, &loss, mtu, 9, mtu, 1, 10, 900, mtu, NULL);
+    cc.type->cc_on_acked(&cc, &loss, mtu, 9, mtu, 1, 10, 900, mtu, NULL, NULL);
+    control.type->cc_on_acked(&control, &loss, mtu, 9, mtu, 1, 10, 900, mtu, NULL, NULL);
     ok(cc.cwnd == control.cwnd);
     uint32_t peak = cc.cwnd;
-    cc.type->cc_on_lost(&cc, &loss, mtu, 10, 20, 1000, mtu);
-    control.type->cc_on_lost(&control, &loss, mtu, 10, 20, 1000, mtu);
+    cc.type->cc_on_lost(&cc, &loss, mtu, 10, 20, 1000, mtu, NULL);
+    control.type->cc_on_lost(&control, &loss, mtu, 10, 20, 1000, mtu, NULL);
     ok(cc.cwnd == control.cwnd && cc.ssthresh == control.ssthresh);
     ok(cc.state.pico.abba.high.cwnd == peak);
     ok((cc.type == &quicly_cc_type_cubic ? cc.state.pico.cubic.cwnd_prior : cc.state.pico.cuback.cwnd_prior) == peak / 2);
     loss.rtt.latest = 80;
-    cc.type->cc_on_acked(&cc, &loss, mtu, 19, mtu, 1, 20, 1050, mtu, NULL);
+    cc.type->cc_on_acked(&cc, &loss, mtu, 19, mtu, 1, 20, 1050, mtu, NULL, NULL);
     ok(cc.cwnd == control.cwnd && cc.state.pico.abba.high.rtt == 80);
     ok(cc.state.pico.abba.low.cwnd == 0);
     ok(cc.state.pico.abba.a == 0 && isnan(cc.state.pico.abba.b));
     loss.rtt.latest = 90;
     uint32_t reduced = cc.cwnd;
-    cc.type->cc_on_acked(&cc, &loss, 0, 20, 0, 1, 21, 1100, mtu, NULL);
+    cc.type->cc_on_acked(&cc, &loss, 0, 20, 0, 1, 21, 1100, mtu, NULL, NULL);
     ok(cc.state.pico.abba.low.cwnd == reduced);
     ok(cc.state.pico.abba.low.rtt == 80);
 
@@ -1364,24 +1364,24 @@ static void test_abba_lifecycle(quicly_init_cc_t *init)
     cc.cwnd = 2 * peak;
     quicly_rtt_init(&loss.rtt, &quicly_spec_context.egress[0].loss, 100);
     quicly_rtt_update(&loss.rtt, 100, 0, 1150);
-    cc.type->cc_on_acked(&cc, &loss, 0, 21, 0, 1, 22, 1150, mtu, NULL);
+    cc.type->cc_on_acked(&cc, &loss, 0, 21, 0, 1, 22, 1150, mtu, NULL, NULL);
     quicly_rtt_update(&loss.rtt, 50, 0, 1200);
     control = cc;
     control.conf = TEST_CC_CONF_WITHOUT_ABBA(control.conf);
     uint32_t before = cc.cwnd;
-    cc.type->cc_on_acked(&cc, &loss, before, 21, before, 1, 22, 1200, mtu, NULL);
-    control.type->cc_on_acked(&control, &loss, before, 21, before, 1, 22, 1200, mtu, NULL);
+    cc.type->cc_on_acked(&cc, &loss, before, 21, before, 1, 22, 1200, mtu, NULL, NULL);
+    control.type->cc_on_acked(&control, &loss, before, 21, before, 1, 22, 1200, mtu, NULL, NULL);
     ok(cc.state.pico.abba.a == (float)(100. / before) && cc.state.pico.abba.b == 0);
     ok(fabs((double)cc.cwnd - before * 1.3) <= 1);
     ok(cc.cwnd > control.cwnd);
 
     /* Neither historical nor current app limitation permits acceleration. */
     before = cc.cwnd;
-    cc.type->cc_on_acked(&cc, &loss, mtu, 22, mtu, 0, 23, 1200, mtu, NULL);
+    cc.type->cc_on_acked(&cc, &loss, mtu, 22, mtu, 0, 23, 1200, mtu, NULL, NULL);
     ok(cc.cwnd == before);
     if (cc.type->cc_update_cc_limited != NULL) {
         cc.type->cc_update_cc_limited(&cc, 0, 1200);
-        cc.type->cc_on_acked(&cc, &loss, mtu, 23, mtu, 1, 24, 1300, mtu, NULL);
+        cc.type->cc_on_acked(&cc, &loss, mtu, 23, mtu, 1, 24, 1300, mtu, NULL, NULL);
         ok(cc.cwnd == before);
         cc.type->cc_update_cc_limited(&cc, 1, 1300);
     }
@@ -1391,13 +1391,13 @@ static void test_abba_lifecycle(quicly_init_cc_t *init)
     struct st_quicly_cc_abba_t saved = cc.state.pico.abba;
     loss.rtt.latest = 80;
     loss.rtt.smoothed = 115;
-    cc.type->cc_on_lost(&cc, &loss, mtu, 24, 30, 1400, mtu);
+    cc.type->cc_on_lost(&cc, &loss, mtu, 24, 30, 1400, mtu, NULL);
     ok(cc.cwnd == (uint32_t)(before * QUICLY_BETA_LOSS));
     ok(cc.state.pico.abba.high.cwnd == before);
     ok(cc.state.pico.abba.high.rtt == 80);
     ok(cc.state.pico.abba.a == 0 && isnan(cc.state.pico.abba.b));
     ok(cc.state.pico.abba.increase_remainder == 0);
-    cc.type->cc_on_lost(&cc, &loss, mtu, 25, 30, 1401, mtu);
+    cc.type->cc_on_lost(&cc, &loss, mtu, 25, 30, 1401, mtu, NULL);
     cc.type->cc_on_late_ack(&cc, 24, 1450);
     ok(cc.cwnd < before);
     cc.type->cc_on_late_ack(&cc, 25, 1451);
@@ -1407,15 +1407,15 @@ static void test_abba_lifecycle(quicly_init_cc_t *init)
     /* ECN uses its own beta and cannot be undone by a late ACK. */
     quicly_rtt_init(&loss.rtt, &quicly_spec_context.egress[0].loss, 115);
     quicly_rtt_update(&loss.rtt, 80, 0, 1500);
-    cc.type->cc_on_lost(&cc, &loss, 0, 30, 40, 1500, mtu);
+    cc.type->cc_on_lost(&cc, &loss, 0, 30, 40, 1500, mtu, NULL);
     ok(cc.cwnd == (uint32_t)(before * QUICLY_BETA_ECN));
     cc.type->cc_on_late_ack(&cc, 30, 1550);
     ok(cc.cwnd == (uint32_t)(before * QUICLY_BETA_ECN));
     /* A new loss can arrive beyond recovery without an intervening ACK. */
     before = cc.cwnd;
-    cc.type->cc_on_lost(&cc, &loss, mtu, 40, 50, 1600, mtu);
+    cc.type->cc_on_lost(&cc, &loss, mtu, 40, 50, 1600, mtu, NULL);
     ok(cc.state.pico.abba.high.cwnd == before);
-    cc.type->cc_on_acked(&cc, &loss, 0, 50, 0, 1, 51, 1700, mtu, NULL);
+    cc.type->cc_on_acked(&cc, &loss, 0, 50, 0, 1, 51, 1700, mtu, NULL, NULL);
     ok(cc.state.pico.abba.low.cwnd == cc.cwnd);
 }
 
@@ -1434,26 +1434,26 @@ static void test_abba_ecn_floor(quicly_init_cc_t *init)
             }
 
             /* CE captures a floor of 80, distinct from latest (120) and SRTT (85), or the initial estimate without samples. */
-            cc.type->cc_on_lost(&cc, &loss, 0, 10, 20, 1000, mtu);
+            cc.type->cc_on_lost(&cc, &loss, 0, 10, 20, 1000, mtu, NULL);
             ok(cc.cwnd == initcwnd / 2);
             quicly_rtt_update(&loss.rtt, 60, 0, 1050);
-            cc.type->cc_on_acked(&cc, &loss, mtu, 19, mtu, 1, 20, 1050, mtu, NULL);
+            cc.type->cc_on_acked(&cc, &loss, mtu, 19, mtu, 1, 20, 1050, mtu, NULL, NULL);
 
             if (undo_loss) {
                 /* Undoing a later packet loss must restore the fixed CE watermark. */
-                cc.type->cc_on_lost(&cc, &loss, mtu, 20, 30, 1060, mtu);
+                cc.type->cc_on_lost(&cc, &loss, mtu, 20, 30, 1060, mtu, NULL);
                 quicly_rtt_update(&loss.rtt, 50, 0, 1070);
-                cc.type->cc_on_acked(&cc, &loss, mtu, 29, mtu, 1, 30, 1070, mtu, NULL);
+                cc.type->cc_on_acked(&cc, &loss, mtu, 29, mtu, 1, 30, 1070, mtu, NULL, NULL);
                 cc.type->cc_on_late_ack(&cc, 20, 1080);
                 ok(cc.cwnd == initcwnd / 2);
             }
 
             if (!undo_loss) {
                 quicly_rtt_update(&loss.rtt, 60, 0, 1090);
-                cc.type->cc_on_acked(&cc, &loss, mtu, 19, mtu, 1, 20, 1090, mtu, NULL);
+                cc.type->cc_on_acked(&cc, &loss, mtu, 19, mtu, 1, 20, 1090, mtu, NULL, NULL);
             }
             quicly_rtt_update(&loss.rtt, 70, 0, 1100);
-            cc.type->cc_on_acked(&cc, &loss, 0, 30, 0, 1, 31, 1100, mtu, NULL);
+            cc.type->cc_on_acked(&cc, &loss, 0, 30, 0, 1, 31, 1100, mtu, NULL, NULL);
 
             /* Flattening the fit between (120000, 80) and (60000, 70) about the low point maps RTT 74 to CWND 96000.
              * At CWND 120000, acknowledging 24000 bytes adds 24000 * (1 - 96000 / 120000) * 3/5 = 2880 bytes. */
@@ -1461,25 +1461,25 @@ static void test_abba_ecn_floor(quicly_init_cc_t *init)
             control = cc;
             control.conf = TEST_CC_CONF_WITHOUT_ABBA(control.conf);
             quicly_rtt_update(&loss.rtt, 74, 0, 1150);
-            cc.type->cc_on_acked(&cc, &loss, 24000, 40, 24000, 1, 41, 1150, mtu, NULL);
-            control.type->cc_on_acked(&control, &loss, 24000, 40, 24000, 1, 41, 1150, mtu, NULL);
+            cc.type->cc_on_acked(&cc, &loss, 24000, 40, 24000, 1, 41, 1150, mtu, NULL, NULL);
+            control.type->cc_on_acked(&control, &loss, 24000, 40, 24000, 1, 41, 1150, mtu, NULL, NULL);
             ok(abs((int)cc.cwnd - 122880) <= 1);
             ok(cc.cwnd > control.cwnd);
 
             /* A subsequent packet-loss event must resume tracking recovery minima. With a recovery minimum of 45
              * and exit RTT of 50, the model is horizontal, so growth at RTT 55 must match the unaccelerated policy. */
             uint32_t peak = cc.cwnd;
-            cc.type->cc_on_lost(&cc, &loss, mtu, 41, 50, 1200, mtu);
+            cc.type->cc_on_lost(&cc, &loss, mtu, 41, 50, 1200, mtu, NULL);
             quicly_rtt_update(&loss.rtt, 45, 0, 1250);
-            cc.type->cc_on_acked(&cc, &loss, mtu, 49, mtu, 1, 50, 1250, mtu, NULL);
+            cc.type->cc_on_acked(&cc, &loss, mtu, 49, mtu, 1, 50, 1250, mtu, NULL, NULL);
             quicly_rtt_update(&loss.rtt, 50, 0, 1300);
-            cc.type->cc_on_acked(&cc, &loss, 0, 50, 0, 1, 51, 1300, mtu, NULL);
+            cc.type->cc_on_acked(&cc, &loss, 0, 50, 0, 1, 51, 1300, mtu, NULL, NULL);
             cc.cwnd = peak;
             control = cc;
             control.conf = TEST_CC_CONF_WITHOUT_ABBA(control.conf);
             quicly_rtt_update(&loss.rtt, 55, 0, 1350);
-            cc.type->cc_on_acked(&cc, &loss, 24000, 51, 24000, 1, 52, 1350, mtu, NULL);
-            control.type->cc_on_acked(&control, &loss, 24000, 51, 24000, 1, 52, 1350, mtu, NULL);
+            cc.type->cc_on_acked(&cc, &loss, 24000, 51, 24000, 1, 52, 1350, mtu, NULL, NULL);
+            control.type->cc_on_acked(&control, &loss, 24000, 51, 24000, 1, 52, 1350, mtu, NULL, NULL);
             ok(cc.cwnd == control.cwnd);
         }
     }
@@ -1491,15 +1491,15 @@ static void test_abba_ack_accounting(quicly_init_cc_t *init)
     quicly_loss_t loss = {.rtt = {.latest = 8, .smoothed = 8, .minimum = 8}};
     uint32_t mtu = 1200, initcwnd = 100 * mtu;
     init->cb(init, &cc, TEST_CC_CONF(initcwnd / mtu, 1, 1, 0), mtu, 0);
-    cc.type->cc_on_lost(&cc, &loss, mtu, 10, 20, 1000, mtu);
-    cc.type->cc_on_acked(&cc, &loss, 0, 20, 0, 1, 21, 1100, mtu, NULL);
+    cc.type->cc_on_lost(&cc, &loss, mtu, 10, 20, 1000, mtu, NULL);
+    cc.type->cc_on_acked(&cc, &loss, 0, 20, 0, 1, 21, 1100, mtu, NULL, NULL);
     /* Above the gain-cap threshold, isolate fractional-byte accounting with a gain of one half per byte ACKed. */
     cc.cwnd = initcwnd;
     uint32_t before = cc.cwnd;
     cc.state.pico.abba.a = 1.f / 1024;
     cc.state.pico.abba.b = 8;
     for (uint64_t pn = 21; pn != 26; ++pn) {
-        cc.type->cc_on_acked(&cc, &loss, 1, pn, 1, 1, pn + 1, 1100, mtu, NULL);
+        cc.type->cc_on_acked(&cc, &loss, 1, pn, 1, 1, pn + 1, 1100, mtu, NULL, NULL);
         ok(cc.cwnd == before + (pn - 20) / 2);
     }
 
@@ -1512,13 +1512,13 @@ static void test_abba_ack_accounting(quicly_init_cc_t *init)
     }
     loss.rtt.latest = 100;
     loss.rtt.smoothed = 117.5;
-    cc.type->cc_on_lost(&cc, &loss, mtu, 30, 40, 1200, mtu);
+    cc.type->cc_on_lost(&cc, &loss, mtu, 30, 40, 1200, mtu, NULL);
     ok(cc.type == &quicly_cc_type_cubic ? cc.state.pico.cubic.fast_convergence : cc.state.pico.cuback.fast_convergence);
     ok(cc.state.pico.abba.high.cwnd == 100000);
-    cc.type->cc_on_acked(&cc, &loss, 0, 40, 0, 1, 41, 1300, mtu, NULL);
+    cc.type->cc_on_acked(&cc, &loss, 0, 40, 0, 1, 41, 1300, mtu, NULL, NULL);
     cc.cwnd = 120000;
     loss.rtt.latest = 110;
-    cc.type->cc_on_acked(&cc, &loss, 0, 41, 0, 1, 42, 1300, mtu, NULL);
+    cc.type->cc_on_acked(&cc, &loss, 0, 41, 0, 1, 42, 1300, mtu, NULL, NULL);
     ok(cc.state.pico.abba.b > 0);
 }
 
@@ -1529,8 +1529,8 @@ static void test_abba_cuback_partial_credit(void)
         quicly_cc_t cc, control;
         quicly_loss_t loss = {.rtt = {.latest = 8, .smoothed = 8, .minimum = 8}};
         quicly_cc_cuback_init.cb(&quicly_cc_cuback_init, &cc, TEST_CC_CONF(initcwnd / mtu, 0, 1, 0), mtu, 0);
-        cc.type->cc_on_lost(&cc, &loss, mtu, 10, 20, 1000, mtu);
-        cc.type->cc_on_acked(&cc, &loss, 0, 20, 0, 1, 21, 1100, mtu, NULL);
+        cc.type->cc_on_lost(&cc, &loss, mtu, 10, 20, 1000, mtu, NULL);
+        cc.type->cc_on_acked(&cc, &loss, 0, 20, 0, 1, 21, 1100, mtu, NULL, NULL);
 
         /* Seed model acceleration independently of the Cuback interval under test. */
         cc.state.pico.abba.a = 1.f / 1024;
@@ -1540,8 +1540,8 @@ static void test_abba_cuback_partial_credit(void)
         uint32_t acked = crosses_interval ? 10 * mtu : 2 * mtu;
         control = cc;
         control.conf = TEST_CC_CONF_WITHOUT_ABBA(control.conf);
-        cc.type->cc_on_acked(&cc, &loss, acked, 21, acked, 1, 22, 1100, mtu, NULL);
-        control.type->cc_on_acked(&control, &loss, acked, 21, acked, 1, 22, 1100, mtu, NULL);
+        cc.type->cc_on_acked(&cc, &loss, acked, 21, acked, 1, 22, 1100, mtu, NULL, NULL);
+        control.type->cc_on_acked(&control, &loss, acked, 21, acked, 1, 22, 1100, mtu, NULL, NULL);
         ok(cc.cwnd > control.cwnd);
         uint32_t remaining = control.state.pico.bytes_to_mtu_increase;
         ok(remaining > 1);
@@ -1550,15 +1550,15 @@ static void test_abba_cuback_partial_credit(void)
         /* Once acceleration closes, the retained credit completes an ordinary MTU increase at exactly the original boundary. */
         loss.rtt.latest = 128;
         uint32_t before = cc.cwnd;
-        cc.type->cc_on_acked(&cc, &loss, remaining - 1, 22, remaining - 1, 1, 23, 1100, mtu, NULL);
+        cc.type->cc_on_acked(&cc, &loss, remaining - 1, 22, remaining - 1, 1, 23, 1100, mtu, NULL, NULL);
         ok(cc.cwnd == before);
         ok(cc.state.pico.bytes_to_mtu_increase == 1);
-        cc.type->cc_on_acked(&cc, &loss, 1, 23, 1, 1, 24, 1100, mtu, NULL);
+        cc.type->cc_on_acked(&cc, &loss, 1, 23, 1, 1, 24, 1100, mtu, NULL, NULL);
         ok(cc.cwnd == before + mtu);
 
         /* A spurious loss must restore the same pending interval as well as the model. */
         remaining = cc.state.pico.bytes_to_mtu_increase;
-        cc.type->cc_on_lost(&cc, &loss, mtu, 30, 40, 1200, mtu);
+        cc.type->cc_on_lost(&cc, &loss, mtu, 30, 40, 1200, mtu, NULL);
         cc.type->cc_on_late_ack(&cc, 30, 1250);
         ok(cc.cwnd == before + mtu);
         ok(cc.state.pico.bytes_to_mtu_increase == remaining);
@@ -1577,13 +1577,13 @@ static void test_abba_startup_and_switch(quicly_init_cc_t *init)
             cc.type->cc_jumpstart(&cc, initcwnd * 2, 5);
             control.type->cc_jumpstart(&control, initcwnd * 2, 5);
         }
-        cc.type->cc_on_lost(&cc, &loss, mtu, 10, 20, 1000, mtu);
-        control.type->cc_on_lost(&control, &loss, mtu, 10, 20, 1000, mtu);
-        cc.type->cc_on_acked(&cc, &loss, initcwnd, 19, initcwnd, 1, 20, 1050, mtu, NULL);
-        control.type->cc_on_acked(&control, &loss, initcwnd, 19, initcwnd, 1, 20, 1050, mtu, NULL);
+        cc.type->cc_on_lost(&cc, &loss, mtu, 10, 20, 1000, mtu, NULL);
+        control.type->cc_on_lost(&control, &loss, mtu, 10, 20, 1000, mtu, NULL);
+        cc.type->cc_on_acked(&cc, &loss, initcwnd, 19, initcwnd, 1, 20, 1050, mtu, NULL, NULL);
+        control.type->cc_on_acked(&control, &loss, initcwnd, 19, initcwnd, 1, 20, 1050, mtu, NULL, NULL);
         ok(cc.cwnd == control.cwnd);
-        cc.type->cc_on_acked(&cc, &loss, 0, 20, 0, 1, 21, 1100, mtu, NULL);
-        control.type->cc_on_acked(&control, &loss, 0, 20, 0, 1, 21, 1100, mtu, NULL);
+        cc.type->cc_on_acked(&cc, &loss, 0, 20, 0, 1, 21, 1100, mtu, NULL, NULL);
+        control.type->cc_on_acked(&control, &loss, 0, 20, 0, 1, 21, 1100, mtu, NULL, NULL);
         ok(cc.cwnd == control.cwnd);
         ok(cc.state.pico.abba.low.cwnd == cc.cwnd);
         cc.type->cc_on_late_ack(&cc, 10, 1150);
@@ -1599,6 +1599,11 @@ static void test_abba_startup_and_switch(quicly_init_cc_t *init)
         quicly_cc_type_t *original = cc.type;
         cc.cwnd_exiting_slow_start = initcwnd;
         cc.ssthresh = cc.cwnd;
+        if (*type == &quicly_cc_type_bbr) {
+            ok(!(*type)->cc_switch(&cc));
+            ok(cc.type == original);
+            continue;
+        }
         ok((*type)->cc_switch(&cc));
         ok(cc.type == *type && cc.conf->normalize_mtu && cc.conf->abba);
         ok(original->cc_switch(&cc));
@@ -1659,9 +1664,9 @@ static const quicly_cc_ecn_counts_t no_ecn_counts = {0};
 static void l4s_acked(quicly_cc_t *cc, quicly_loss_t *loss, uint32_t bytes, uint64_t largest_acked, uint64_t next_pn, int64_t now,
                       uint32_t mtu, uint64_t acked, uint64_t ce)
 {
-    cc->type->cc_on_acked(cc, loss, bytes, largest_acked, bytes, 1, next_pn, now, mtu, &(quicly_cc_ecn_counts_t){acked, ce});
+    cc->type->cc_on_acked(cc, loss, bytes, largest_acked, bytes, 1, next_pn, now, mtu, &(quicly_cc_ecn_counts_t){acked, ce}, NULL);
     if (ce != 0)
-        cc->type->cc_on_lost(cc, loss, 0, largest_acked, next_pn, now, mtu);
+        cc->type->cc_on_lost(cc, loss, 0, largest_acked, next_pn, now, mtu, NULL);
 }
 
 static void test_prague_estimator(void)
@@ -1757,12 +1762,12 @@ static void test_prague_growth(void)
 
     /* Past recovery, the estimator starts, and Prague adds one MTU per CWND acknowledged (as SRTT is above the virtual RTT),
      * carrying the fraction. */
-    cc.type->cc_on_acked(&cc, &loss, 25 * mtu, 100, 50 * mtu, 1, 200, 1100, mtu, &no_ecn_counts);
+    cc.type->cc_on_acked(&cc, &loss, 25 * mtu, 100, 50 * mtu, 1, 200, 1100, mtu, &no_ecn_counts, NULL);
     ok(prague_is_running(&cc.state.pico.prague) && cc.state.pico.prague.update_at == 1200);
     ok(cc.cwnd == 50 * mtu && cc.state.pico.prague.increase_carry == 0.5);
-    cc.type->cc_on_acked(&cc, &loss, 25 * mtu, 101, 50 * mtu, 1, 200, 1110, mtu, &no_ecn_counts);
+    cc.type->cc_on_acked(&cc, &loss, 25 * mtu, 101, 50 * mtu, 1, 200, 1110, mtu, &no_ecn_counts, NULL);
     ok(cc.cwnd == 51 * mtu && cc.state.pico.prague.increase_carry == 0);
-    cc.type->cc_on_acked(&cc, &loss, 17 * mtu, 102, 51 * mtu, 1, 200, 1120, mtu, &no_ecn_counts);
+    cc.type->cc_on_acked(&cc, &loss, 17 * mtu, 102, 51 * mtu, 1, 200, 1120, mtu, &no_ecn_counts, NULL);
     double carry = cc.state.pico.prague.increase_carry;
     ok(cc.cwnd == 51 * mtu && fabs(carry - 1. / 3) < 1e-9);
 
@@ -1786,7 +1791,7 @@ static void test_prague_growth(void)
     ok(cc.cwnd == before && cc.num_loss_episodes == 1);
     ok(fabs(cc.state.pico.prague.increase_carry - (carry + (double)mtu / before)) < 1e-9);
     uint32_t bytes = (uint32_t)ceil((1 - cc.state.pico.prague.increase_carry) * before);
-    cc.type->cc_on_acked(&cc, &loss, bytes, 191, bytes, 1, 200, 1220, mtu, &no_ecn_counts);
+    cc.type->cc_on_acked(&cc, &loss, bytes, 191, bytes, 1, 200, 1220, mtu, &no_ecn_counts, NULL);
     ok(cc.cwnd == before + mtu);
     before = cc.cwnd;
     l4s_acked(&cc, &loss, 0, 201, 300, 1290, mtu, 1, 1);
@@ -1813,7 +1818,7 @@ static void test_prague_loss(void)
 
     /* Loss selects CUBACK growth, leaving alpha intact; the estimator keeps running during loss recovery. */
     uint32_t before = cc.cwnd;
-    cc.type->cc_on_lost(&cc, &loss, mtu, 45, 50, 210, mtu);
+    cc.type->cc_on_lost(&cc, &loss, mtu, 45, 50, 210, mtu, NULL);
     ok(cc.cwnd == (uint32_t)(before * QUICLY_BETA_LOSS));
     ok(!cc.state.pico.cuback.by_ecn && cc.state.pico.prague.alpha == alpha);
     ok(cc.state.pico.cuback.cwnd_prior == before && !cc.state.pico.cuback.fast_convergence);
@@ -1821,7 +1826,7 @@ static void test_prague_loss(void)
     uint32_t reduced = cc.cwnd;
     l4s_acked(&cc, &loss, 0, 49, 60, 300, mtu, 16, 0);
     ok(cc.state.pico.prague.alpha == (float)(alpha * 15 / 16));
-    cc.type->cc_on_acked(&cc, &loss, mtu, 49, reduced, 1, 60, 300, mtu, &no_ecn_counts);
+    cc.type->cc_on_acked(&cc, &loss, mtu, 49, reduced, 1, 60, 300, mtu, &no_ecn_counts, NULL);
     ok(cc.cwnd == reduced);
 
     /* Undo restores the growth policy and window, but does not roll back newer alpha samples. */
@@ -1829,8 +1834,8 @@ static void test_prague_loss(void)
     ok(cc.cwnd == before && cc.state.pico.cuback.by_ecn);
     ok(cc.state.pico.prague.alpha == (float)(alpha * 15 / 16));
 
-    cc.type->cc_on_lost(&cc, &loss, mtu, 60, 70, 310, mtu);
-    cc.type->cc_on_acked(&cc, &loss, 0, 70, 0, 1, 80, 320, mtu, &no_ecn_counts);
+    cc.type->cc_on_lost(&cc, &loss, mtu, 60, 70, 310, mtu, NULL);
+    cc.type->cc_on_acked(&cc, &loss, 0, 70, 0, 1, 80, 320, mtu, &no_ecn_counts, NULL);
     ok(calc_bytes_per_mtu_increase(&cc, &loss, mtu) ==
        cuback_bytes_per_mtu_increase(&cc.state.pico.cuback, cc.cwnd, cc.ssthresh, mtu, mtu));
     before = cc.cwnd;
@@ -1846,7 +1851,7 @@ static void test_prague_loss(void)
     /* A loss following the Prague reduction is acted on as a new episode, selecting CUBACK growth
      * and leaving alpha intact. */
     uint32_t num_loss_episodes = cc.num_loss_episodes, num_ecn_loss_episodes = cc.num_ecn_loss_episodes;
-    cc.type->cc_on_lost(&cc, &loss, mtu, 72, 85, 332, mtu);
+    cc.type->cc_on_lost(&cc, &loss, mtu, 72, 85, 332, mtu, NULL);
     ok(cc.cwnd == (uint32_t)(before * QUICLY_BETA_LOSS));
     ok(cc.recovery_end == 85);
     ok(cc.num_loss_episodes == num_loss_episodes + 1 && cc.num_ecn_loss_episodes == num_ecn_loss_episodes);
@@ -1854,7 +1859,7 @@ static void test_prague_loss(void)
     ok(cc.state.pico.prague.alpha == alpha);
     /* Once CUBACK growth is selected, a further loss in the new recovery period is ignored as usual. */
     before = cc.cwnd;
-    cc.type->cc_on_lost(&cc, &loss, mtu, 73, 86, 333, mtu);
+    cc.type->cc_on_lost(&cc, &loss, mtu, 73, 86, 333, mtu, NULL);
     ok(cc.cwnd == before && cc.num_loss_episodes == num_loss_episodes + 1);
     l4s_acked(&cc, &loss, 0, 81, 90, 450, mtu, 1, 1);
     ok(!cc.state.pico.cuback.by_ecn); /* feedback from before loss does not override loss recovery */
@@ -1890,7 +1895,7 @@ static void test_prague_recovery_exit(void)
     ok(cc.cwnd < cwnd && cc.num_prague_reductions == 1);
 
     /* Loss recovery suppresses CE likewise, until its exit is observed; the estimator keeps running. */
-    cc.type->cc_on_lost(&cc, &loss, mtu, 16, 30, 400, mtu);
+    cc.type->cc_on_lost(&cc, &loss, mtu, 16, 30, 400, mtu, NULL);
     ok(cc.recovery_end == 30 && cc.state.pico.prague.ignore_ce_until == INFINITY);
     cwnd = cc.cwnd;
     l4s_acked(&cc, &loss, 0, 25, 30, 1000, mtu, 1, 1);
@@ -1925,13 +1930,13 @@ static void test_prague_abba(void)
     /* Prague growth to 1.07 * high, which is beyond high * (2 - 0.95) but not beyond high * (2 - QUICLY_BETA_ECN), makes the model
      * proportional. */
     uint32_t reduced = cc.cwnd;
-    cc.type->cc_on_acked(&cc, &loss, 6 * reduced, 21, 6 * reduced, 1, 40, 210, mtu, &no_ecn_counts);
-    cc.type->cc_on_acked(&cc, &loss, cc.cwnd, 22, cc.cwnd, 1, 40, 220, mtu, &no_ecn_counts);
+    cc.type->cc_on_acked(&cc, &loss, 6 * reduced, 21, 6 * reduced, 1, 40, 210, mtu, &no_ecn_counts, NULL);
+    cc.type->cc_on_acked(&cc, &loss, cc.cwnd, 22, cc.cwnd, 1, 40, 220, mtu, &no_ecn_counts, NULL);
     ok(cc.state.pico.abba.b == 0);
 
     /* With RTT staying flat, Prague growth beyond the window at which the model became proportional is accelerated. */
     uint32_t cwnd = cc.cwnd;
-    cc.type->cc_on_acked(&cc, &loss, 10 * mtu, 23, 10 * mtu, 1, 40, 230, mtu, &no_ecn_counts);
+    cc.type->cc_on_acked(&cc, &loss, 10 * mtu, 23, 10 * mtu, 1, 40, 230, mtu, &no_ecn_counts, NULL);
     ok(cc.cwnd > cwnd && cc.cwnd_increase_accel == cc.cwnd - cwnd);
 }
 
@@ -1950,11 +1955,11 @@ static void test_prague_ecn_disabled(void)
 
     /* Once ECN is disabled, the estimator stops and CUBACK growth resumes. */
     uint32_t before = cc.cwnd;
-    cc.type->cc_on_acked(&cc, &loss, 0, 22, before, 1, 30, 300, mtu, NULL);
+    cc.type->cc_on_acked(&cc, &loss, 0, 22, before, 1, 30, 300, mtu, NULL, NULL);
     ok(!prague_is_running(&cc.state.pico.prague) && isnan(cc.state.pico.prague.alpha));
     ok(!cc.state.pico.cuback.by_ecn && !in_prague_ca(&cc));
     ok(cc.cwnd == before);
-    cc.type->cc_on_acked(&cc, &loss, mtu, 23, before, 1, 30, 310, mtu, NULL);
+    cc.type->cc_on_acked(&cc, &loss, mtu, 23, before, 1, 30, 310, mtu, NULL, NULL);
     ok(cc.state.pico.prague.increase_carry == 0);
     ok(calc_bytes_per_mtu_increase(&cc, &loss, mtu) ==
        cuback_bytes_per_mtu_increase(&cc.state.pico.cuback, cc.cwnd, cc.ssthresh, mtu, mtu));
@@ -1962,9 +1967,212 @@ static void test_prague_ecn_disabled(void)
     /* Subsequent congestion signals receive the classic response. */
     before = cc.cwnd;
     uint32_t num_loss_episodes = cc.num_loss_episodes;
-    cc.type->cc_on_lost(&cc, &loss, 0, 25, 40, 320, mtu);
+    cc.type->cc_on_lost(&cc, &loss, 0, 25, 40, 320, mtu, NULL);
     ok(cc.num_loss_episodes == num_loss_episodes + 1 && cc.num_prague_reductions == 1);
     ok(cc.cwnd == (uint32_t)(before * (QUICLY_USE_ABE ? QUICLY_BETA_ECN : QUICLY_BETA_LOSS)));
+}
+
+/* Drives BBR one round trip at a time: send a window, then deliver its acks and losses in order at
+ * the link rate, passing the snapshot inputs quicly would. */
+typedef struct st_bbr_sim_t {
+    quicly_cc_t cc;
+    quicly_loss_t loss;
+    uint32_t mtu;
+    double now;       /* ms */
+    double link_rate; /* bytes per ms */
+    double base_rtt;  /* ms */
+    uint64_t next_pn;
+    uint64_t delivered;
+    uint64_t lost;
+} bbr_sim_t;
+
+#define BBR_SIM_MAX_PACKETS 4096
+#define BBR_IDLE_RESTART(w) (((w) >> 20) & 1) /* bit 20 of picoquic_bbr_observe()'s word */
+
+static void bbr_sim_init(bbr_sim_t *sim, double link_rate, double base_rtt)
+{
+    *sim = (bbr_sim_t){.mtu = 1200, .now = 1000, .link_rate = link_rate, .base_rtt = base_rtt, .next_pn = 1};
+    sim->loss.rtt.latest = base_rtt;
+    sim->loss.rtt.smoothed = base_rtt;
+    sim->loss.rtt.minimum = base_rtt;
+    quicly_cc_bbr_init.cb(&quicly_cc_bbr_init, &sim->cc, TEST_CC_CONF(10, 0, 0, 0), sim->mtu, sim->now);
+}
+
+static const char *bbr_sim_state(bbr_sim_t *sim)
+{
+    return quicly_cc_bbr_state_name(QUICLY_CC_BBR_OBSERVED_STATE(sim->cc.state.bbr.cc_state));
+}
+
+/* Sends one window and processes it. `lose[i]` marks the i-th packet as lost. Returns the number of packets sent. */
+static size_t bbr_sim_round(bbr_sim_t *sim, const uint8_t *lose)
+{
+    struct {
+        uint64_t pn;
+        double sent_at;
+        uint64_t delivered_prior;
+        uint64_t lost_prior;
+        uint64_t inflight_prior;
+    } pkts[BBR_SIM_MAX_PACKETS];
+    size_t n = sim->cc.cwnd / sim->mtu;
+    if (n > BBR_SIM_MAX_PACKETS)
+        n = BBR_SIM_MAX_PACKETS;
+
+    for (size_t i = 0; i < n; ++i) {
+        pkts[i].pn = sim->next_pn++;
+        pkts[i].sent_at = sim->now;
+        pkts[i].delivered_prior = sim->delivered;
+        pkts[i].lost_prior = sim->lost;
+        pkts[i].inflight_prior = sim->loss.sentmap.bytes_in_flight;
+        sim->loss.sentmap.bytes_in_flight += sim->mtu;
+        sim->cc.type->cc_on_sent(&sim->cc, &sim->loss, sim->mtu, sim->next_pn, sim->now, 0);
+    }
+
+    /* the window drains at the link rate, or arrives within one RTT if it is below it */
+    double window_rate = (double)n * sim->mtu / sim->base_rtt;
+    double rate = window_rate < sim->link_rate ? window_rate : sim->link_rate;
+    double at = sim->now + sim->base_rtt;
+    for (size_t i = 0; i < n; ++i) {
+        at += sim->mtu / rate;
+        sim->loss.sentmap.bytes_in_flight -= sim->mtu;
+        sim->loss.rtt.latest = (float)(at - pkts[i].sent_at);
+        sim->loss.rtt.smoothed = sim->loss.rtt.latest;
+        if (lose != NULL && lose[i]) {
+            sim->lost += sim->mtu;
+            quicly_cc_bbr_loss_params_t params = {.delivered_since_sent = sim->delivered - pkts[i].delivered_prior,
+                                                  .inflight_prior = pkts[i].inflight_prior,
+                                                  .lost_since_sent = sim->lost - pkts[i].lost_prior};
+            sim->cc.type->cc_on_lost(&sim->cc, &sim->loss, sim->mtu, pkts[i].pn, sim->next_pn, at, sim->mtu, &params);
+        } else {
+            sim->delivered += sim->mtu;
+            quicly_cc_bbr_ack_params_t params = {.delivered_since_sent = sim->delivered - pkts[i].delivered_prior,
+                                                 .inflight_prior = pkts[i].inflight_prior,
+                                                 .lost_since_sent = sim->lost - pkts[i].lost_prior,
+                                                 .bandwidth_estimate = (uint64_t)(rate * 1000)};
+            sim->cc.type->cc_on_acked(&sim->cc, &sim->loss, sim->mtu, pkts[i].pn, (uint32_t)sim->loss.sentmap.bytes_in_flight, 1,
+                                      sim->next_pn, at, sim->mtu, NULL, &params);
+        }
+    }
+    sim->now = at;
+    return n;
+}
+
+static void test_bbr_lifecycle(void)
+{
+    bbr_sim_t sim;
+    bbr_sim_init(&sim, 10000, 20);
+
+    ok(sim.cc.type == &quicly_cc_type_bbr);
+    ok(sim.cc.type->requires_pacing);
+    ok(sim.cc.cwnd == 10 * sim.mtu);
+    ok(strcmp(bbr_sim_state(&sim), "startup") == 0);
+    ok(sim.cc.state.bbr.startups == 1);
+    ok(sim.cc.state.bbr.path != NULL);
+
+    sim.cc.type->cc_dispose(&sim.cc);
+    ok(sim.cc.state.bbr.path == NULL);
+}
+
+static void test_bbr_startup_plateau(void)
+{
+    bbr_sim_t sim;
+    bbr_sim_init(&sim, 10000, 20); /* 10 MB/s, 20 ms: BDP 200 KB */
+
+    /* Startup paces well above the rate it measures, and the rate reaches quicly's pacer */
+    bbr_sim_round(&sim, NULL);
+    double measured = 10. * sim.mtu / sim.base_rtt;
+    ok(strcmp(bbr_sim_state(&sim), "startup") == 0);
+    ok(sim.cc.pacing_rate > 2 * measured);
+
+    /* growth stops at the link rate, so Startup ends on the plateau */
+    size_t round;
+    for (round = 0; round < 20 && strcmp(bbr_sim_state(&sim), "startup") == 0; ++round)
+        bbr_sim_round(&sim, NULL);
+    ok(round < 20);
+    ok(sim.cc.state.bbr.bw > 0.9 * sim.link_rate * 1000 && sim.cc.state.bbr.bw < 1.1 * sim.link_rate * 1000);
+
+    /* after Drain it paces close to the link rate with a window of at least the BDP */
+    for (round = 0; round < 10; ++round)
+        bbr_sim_round(&sim, NULL);
+    ok(strncmp(bbr_sim_state(&sim), "probe_bw", 8) == 0);
+    ok(sim.cc.pacing_rate > 0.7 * sim.link_rate && sim.cc.pacing_rate < 1.3 * sim.link_rate);
+    ok(sim.cc.cwnd >= sim.link_rate * sim.base_rtt);
+
+    sim.cc.type->cc_dispose(&sim.cc);
+}
+
+/* Loses `count` packets of the fourth round, spread out or back to back, and returns BBR's state after the next round. */
+static const char *bbr_startup_after_loss(bbr_sim_t *sim, size_t count, int spread)
+{
+    uint8_t lose[BBR_SIM_MAX_PACKETS] = {0};
+
+    bbr_sim_init(sim, 1000000, 20); /* fast enough that the delivery rate keeps growing through Startup */
+    for (int round = 0; round < 3; ++round)
+        bbr_sim_round(sim, NULL);
+    size_t n = sim->cc.cwnd / sim->mtu;
+    for (size_t i = 0; i < count; ++i)
+        lose[spread ? (i + 1) * n / (count + 1) : n / 2 + i] = 1;
+    bbr_sim_round(sim, lose);
+    bbr_sim_round(sim, NULL);
+    return bbr_sim_state(sim);
+}
+
+static void test_bbr_startup_high_loss(void)
+{
+    bbr_sim_t sim;
+
+    /* 8 separate losses (over 2% of the round, at least 6 ranges) end Startup */
+    ok(strcmp(bbr_startup_after_loss(&sim, 8, 1), "startup") != 0);
+    sim.cc.type->cc_dispose(&sim.cc);
+
+    /* the same bytes lost in one range do not */
+    ok(strcmp(bbr_startup_after_loss(&sim, 8, 0), "startup") == 0);
+    sim.cc.type->cc_dispose(&sim.cc);
+}
+
+static void test_bbr_no_rtt_sample(void)
+{
+    bbr_sim_t sim;
+    bbr_sim_init(&sim, 10000, 20);
+
+    /* on a new path, acks whose largest packet is ACK-only take no RTT sample, so rtt.latest stays
+     * 0; enough of them would fill BBR's 7-slot RTT jitter buffer */
+    sim.loss.rtt.latest = 0;
+    quicly_cc_bbr_ack_params_t params = {0};
+    for (int i = 0; i < 8; ++i) {
+        sim.now += 2;
+        sim.cc.type->cc_on_acked(&sim.cc, &sim.loss, 0, 0, 0, 1, sim.next_pn, sim.now, sim.mtu, NULL, &params);
+    }
+
+    /* it must not become BBR's min RTT, which would hold cwnd under the BDP */
+    for (int round = 0; round < 20; ++round)
+        bbr_sim_round(&sim, NULL);
+    ok(sim.cc.cwnd >= sim.link_rate * sim.base_rtt);
+
+    sim.cc.type->cc_dispose(&sim.cc);
+}
+
+static void test_bbr_restart_from_idle(void)
+{
+    bbr_sim_t sim;
+    bbr_sim_init(&sim, 10000, 20);
+    for (int round = 0; round < 20; ++round)
+        bbr_sim_round(&sim, NULL);
+    const char *state = bbr_sim_state(&sim);
+    uint32_t cwnd = sim.cc.cwnd;
+    sim.now += 1000;
+
+    /* a send that is not app-limited is not a restart */
+    sim.loss.sentmap.bytes_in_flight = sim.mtu;
+    sim.cc.type->cc_on_sent(&sim.cc, &sim.loss, sim.mtu, sim.next_pn, sim.now, 0);
+    ok(!BBR_IDLE_RESTART(sim.cc.state.bbr.cc_state));
+
+    /* the first app-limited send with nothing else in flight restarts from idle without leaving the state */
+    sim.cc.type->cc_on_sent(&sim.cc, &sim.loss, sim.mtu, sim.next_pn, sim.now, 1);
+    ok(BBR_IDLE_RESTART(sim.cc.state.bbr.cc_state));
+    ok(strcmp(bbr_sim_state(&sim), state) == 0);
+    ok(sim.cc.cwnd == cwnd);
+
+    sim.cc.type->cc_dispose(&sim.cc);
 }
 
 void test_cc(void)
@@ -1976,6 +2184,11 @@ void test_cc(void)
     subtest("prague-recovery-exit", test_prague_recovery_exit);
     subtest("prague-abba", test_prague_abba);
     subtest("prague-ecn-disabled", test_prague_ecn_disabled);
+    subtest("bbr-lifecycle", test_bbr_lifecycle);
+    subtest("bbr-startup-plateau", test_bbr_startup_plateau);
+    subtest("bbr-startup-high-loss", test_bbr_startup_high_loss);
+    subtest("bbr-restart-from-idle", test_bbr_restart_from_idle);
+    subtest("bbr-no-rtt-sample", test_bbr_no_rtt_sample);
     subtest("fast-cbrt", test_fast_cbrt);
     subtest("rapid-start", test_rapid_start);
     subtest("abba", test_abba);
